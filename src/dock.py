@@ -16,12 +16,16 @@ from datetime import datetime
 from PyQt6.QtCore import Qt, QTimer, QRectF, QPointF, QRect, QPoint, QLocale, QDate
 from PyQt6.QtGui import (QActionGroup, QColor, QCursor, QFont, QFontMetrics, QGuiApplication,
                          QBrush, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QRadialGradient, QRegion,
-                         QTransform)
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox, QStyle, QWidget
+                         QPixmap, QTransform)
+from PyQt6.QtWidgets import (QApplication, QColorDialog, QFileDialog, QInputDialog, QLineEdit, QMenu, QMessageBox,
+                             QStyle, QWidget)
 
 import dockconfig
+import dockfilter
 import dockwin
 from dockpreview import PreviewPopup
+import dockgroup
+from dockgroup import GroupItem, GroupPopup
 import dockclock
 
 APP_NAME = "Dock"
@@ -37,31 +41,106 @@ DRAG_OUT = 80          # pull a pinned icon this far past the icons (px) to remo
 POOF_SECONDS = 0.45
 DROP_SLACK = 18        # extra px above the idle icon strip that still accepts drops
 
-# Themed icons bundled with Dock, applied by exe name unless the item has its own "icon".
-DEFAULT_ICONS = {"explorer.exe": "explorer-blackhole.png",
-                 "msrdc.exe": "remote-desktop-space.png",      # "Remote Desktop" (Windows App sessions)
-                 "mstsc.exe": "remote-desktop-space.png",      # Remote Desktop Connection
-                 "notepad.exe": "notes-space.png",             # Notepad ("Notes")
-                 "brave.exe": "brave-space.png",
-                 "systemsettings.exe": "settings-space.png"}   # Windows Settings (pinned as a shell item)
-SIMPLE_ICONS = {"explorer.exe": "simple-folder.png",
-                "msrdc.exe": "simple-rdp.png",
-                "mstsc.exe": "simple-rdp.png",
-                "notepad.exe": "simple-notes.png",
-                "brave.exe": "simple-brave.png",
-                "systemsettings.exe": "simple-settings.png"}
-# Store/shell ids that identify a themed app when the item has no exe path.
-AUMID_EXES = (("microsoft.windowsnotepad", "notepad.exe"),
-              ("windows.immersivecontrolpanel", "systemsettings.exe"),
-              ("microsoftcorporationii.windows365", "windows365.exe"),
-              ("microsoft.windows.remotedesktop", "mstsc.exe"))
+# Themed (Simple style) icons bundled with Dock, applied by exe name unless the item has its own "icon".
+# Windows app icons were drawn by tools/winapp_icons/; tools/winapp_icons/MAPPING.md lists every match key.
+THEMED_ICONS = {
+    "explorer.exe": "simple-folder.png",
+    "msrdc.exe": "simple-rdp.png",      # "Remote Desktop" (Windows App sessions)
+    "mstsc.exe": "simple-rdp.png",      # Remote Desktop Connection
+    "notepad.exe": "simple-notes.png",      # Notepad ("Notes")
+    "brave.exe": "simple-brave.png",
+    "systemsettings.exe": "simple-settings.png",      # Windows Settings (pinned as a shell item)
+    # Windows apps (Edge matches by exe only: its Start id is just 'MSEdge')
+    "calculatorapp.exe": "simple-calculator.png",
+    "calc.exe": "simple-calculator.png",
+    "mspaint.exe": "simple-paint.png",
+    "photos.exe": "simple-photos.png",
+    "snippingtool.exe": "simple-snipping.png",
+    "windowsterminal.exe": "simple-terminal.png",
+    "wt.exe": "simple-terminal.png",
+    "openconsole.exe": "simple-terminal.png",
+    "cmd.exe": "simple-cmd.png",
+    "powershell.exe": "simple-powershell.png",
+    "pwsh.exe": "simple-powershell.png",
+    "taskmgr.exe": "simple-taskmgr.png",
+    "control.exe": "simple-controlpanel.png",
+    "winstore.app.exe": "simple-store.png",
+    "msedge.exe": "simple-edge.png",
+    "time.exe": "simple-clock.png",
+    "hxcalendarappimm.exe": "simple-calendar.png",
+    "olk.exe": "simple-mail.png",
+    "hxoutlook.exe": "simple-mail.png",
+    "windowscamera.exe": "simple-camera.png",
+    "microsoft.media.player.exe": "simple-mediaplayer.png",
+    "wmplayer.exe": "simple-mediaplayer.png",
+    "soundrecorder.exe": "simple-recorder.png",
+    "maps.exe": "simple-maps.png",
+    "microsoft.msn.weather.exe": "simple-weather.png",
+    "xboxpcapp.exe": "simple-xbox.png",
+    "xboxpcappce.exe": "simple-xbox.png",
+    "phoneexperiencehost.exe": "simple-phonelink.png",
+    "yourphone.exe": "simple-phonelink.png",
+    "ms-teams.exe": "simple-teams.png",
+    "clipchamp.exe": "simple-clipchamp.png",
+    "recyclebin.shell": "simple-recyclebin.png",
+    "sechealthui.exe": "simple-security.png",
+    "copilot.exe": "simple-copilot.png",
+    "gethelp.exe": "simple-gethelp.png",
+    "tips.exe": "simple-tips.png",
+    "regedit.exe": "simple-regedit.png",
+    "charmap.exe": "simple-charmap.png",
+    "magnify.exe": "simple-magnifier.png",
+    "stickynotes.exe": "simple-stickynotes.png",
+    "todos.exe": "simple-todo.png",
+    "onedrive.exe": "simple-onedrive.png",
+}
+# Store/shell ids that identify a themed app when the item has no exe path (substring of the lower-cased path).
+# Keep the package-family fragments exact: 'microsoft.copilot_8wekyb3d8bbwe' must not match GitHub Copilot.
+AUMID_EXES = (
+    ("microsoft.windowsnotepad", "notepad.exe"),
+    ("windows.immersivecontrolpanel", "systemsettings.exe"),
+    ("microsoftcorporationii.windows365", "windows365.exe"),
+    ("microsoft.windows.remotedesktop", "mstsc.exe"),
+    ("microsoft.windowscalculator", "calculatorapp.exe"),
+    ("microsoft.paint_", "mspaint.exe"),
+    ("microsoft.windows.photos", "photos.exe"),
+    ("microsoft.screensketch", "snippingtool.exe"),
+    ("microsoft.windowsterminal", "windowsterminal.exe"),
+    ("microsoft.powershell_", "powershell.exe"),
+    ("microsoft.windows.controlpanel", "control.exe"),
+    ("microsoft.windowsstore_", "winstore.app.exe"),
+    ("microsoft.windowsalarms", "time.exe"),
+    ("microsoft.windowslive.calendar", "hxcalendarappimm.exe"),
+    ("microsoft.outlookforwindows", "olk.exe"),
+    ("microsoft.windowslive.mail", "olk.exe"),
+    ("microsoft.windowscamera", "windowscamera.exe"),
+    ("microsoft.zunemusic", "microsoft.media.player.exe"),
+    ("microsoft.windows.mediaplayer32", "microsoft.media.player.exe"),
+    ("microsoft.windowssoundrecorder", "soundrecorder.exe"),
+    ("microsoft.windowsmaps", "maps.exe"),
+    ("microsoft.bingweather", "microsoft.msn.weather.exe"),
+    ("microsoft.gamingapp", "xboxpcapp.exe"),
+    ("microsoft.yourphone", "phoneexperiencehost.exe"),
+    ("msteams_8wekyb3d8bbwe", "ms-teams.exe"),
+    ("clipchamp.clipchamp", "clipchamp.exe"),
+    ("shell:recyclebinfolder", "recyclebin.shell"),
+    ("645ff040-5081-101b-9f08-00aa002f954e", "recyclebin.shell"),
+    ("microsoft.sechealthui", "sechealthui.exe"),
+    ("microsoft.copilot_8wekyb3d8bbwe", "copilot.exe"),
+    ("microsoft.gethelp", "gethelp.exe"),
+    ("microsoft.getstarted", "tips.exe"),
+    ("microsoft.microsoftstickynotes", "stickynotes.exe"),
+    ("microsoft.todos", "todos.exe"),
+    ("microsoft.skydrive.desktop", "onedrive.exe"),
+)
 
-ICON_STYLE = "detailed"        # current themed icon style (from config "icon_style")
+ICON_STYLE = "simple"          # current icon style (from config "icon_style"); "original" = no themed icons
 
 
 def set_icon_style(style):
     global ICON_STYLE
-    ICON_STYLE = style if style in ("detailed", "simple") else "detailed"
+    ICON_STYLE = style if style in ("simple", "original") else "simple"
+
 ICON_USER_DIR = os.path.join(dockconfig.CONFIG_DIR, "icons")
 DIV_HIT = 6            # extra px on each side of the divider that still grabs it
 MIN_ICON, MAX_ICON = 32, 96
@@ -166,6 +245,22 @@ def _make_shadow(img):
                         Qt.TransformationMode.SmoothTransformation)
 
 
+dockgroup.make_shadow = _make_shadow
+MERGE_MS = 420         # rest a dragged icon on another icon's centre this long to make a group
+MERGE_ZONE = 0.24      # ... within this fraction of the icon size from its centre
+
+
+def is_group(it):
+    return getattr(it, "is_group", False)
+
+
+def make_item(d):
+    """A pinned entry from the config: a DockItem, or a GroupItem for {"kind": "group", ...}."""
+    if isinstance(d, dict) and d.get("kind") == "group":
+        return GroupItem(d.get("name"), [DockItem(m) for m in d.get("items") or []])
+    return DockItem(d)
+
+
 class Slot:
     """A non-icon entry in the row: an insertion gap or the divider."""
 
@@ -208,6 +303,10 @@ class DockItem:
         self.target = 1.0
         self.levels = []
         self.shadow = None
+        self.bundled = False        # showing one of Dock's own themed icons (they already have a rim)
+        self._fgen = -1             # icon filter cache: settings generation, 256 px result, sizes
+        self._fbase = None
+        self._flv = {}
         self._prepare()
 
     def _prepare(self):
@@ -287,7 +386,7 @@ class DockItem:
         if not is_url(self.path):
             cands.append(os.path.basename(low.replace("/", "\\")))
         for c in cands:
-            if c and c in DEFAULT_ICONS:
+            if c and c in THEMED_ICONS:
                 return c
         # Store app ids / shell paths without an exe
         for frag, exe in AUMID_EXES:
@@ -299,8 +398,8 @@ class DockItem:
         """Custom icon from the config, else a bundled themed default for this exe, else None."""
         ic = self.data.get("icon")
         key = self._theme_key()
-        default = DEFAULT_ICONS.get(key)
-        self.default_icon = bool(default)
+        default = THEMED_ICONS.get(key)
+        self.default_icon = bool(default) and ICON_STYLE != "original"
         if ic == "system":
             return None
         if ic:
@@ -309,20 +408,32 @@ class DockItem:
                 img = load_image_file(p)
                 if img is not None:
                     return img
-        if default and ICON_STYLE == "simple" and key in SIMPLE_ICONS:
-            img = load_image_file(resource(os.path.join("assets", "icons", SIMPLE_ICONS[key])))
-            if img is not None:
-                return img
+        if ICON_STYLE == "original":
+            return None                 # no themed replacements: the real Windows icon (custom icons above still win)
         if default:
-            return load_image_file(resource(os.path.join("assets", "icons", default)))
+            img = load_image_file(resource(os.path.join("assets", "icons", default)))
+            self.bundled = img is not None
+            return img
         return None
 
     def image_for(self, px):
-        best = self.levels[0][1]
+        size, best = self.levels[0]
         for s, img in self.levels:
             if s >= px:
-                best = img
-        return best
+                size, best = s, img
+        if not dockfilter.enabled() or self.data.get("no_filter"):
+            return best
+        # filtered: computed once per icon (256 px) and per size, until the settings change
+        if self._fgen != dockfilter.GEN:
+            self._fgen, self._fbase, self._flv = dockfilter.GEN, None, {}
+        got = self._flv.get(size)
+        if got is None:
+            if self._fbase is None:
+                self._fbase = dockfilter.apply(self.levels[0][1], self.bundled)
+            got = self._fbase if size == self.levels[0][0] else self._fbase.scaled(
+                size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self._flv[size] = got
+        return got
 
 
 # ----------------------------------------------------------------------------
@@ -341,7 +452,7 @@ class Dock(QWidget):
         self.setAcceptDrops(True)
         self.setWindowTitle(APP_NAME)
         self.cfg = cfg
-        self.items = [DockItem(d) for d in cfg["items"]]   # pinned
+        self.items = [make_item(d) for d in cfg["items"]]   # pinned (apps and groups)
         self.running = []                                   # running, not pinned
         self.run_cache = {}                                 # exe -> DockItem (icons are cached)
         self.gaps = []                                      # insertion gaps (Slot)
@@ -374,6 +485,15 @@ class Dock(QWidget):
         self.pv_timer.setInterval(PREVIEW_DELAY_MS)
         self.pv_timer.timeout.connect(self._show_preview)
         self.preview = PreviewPopup(self)
+        self.group_popup = GroupPopup(self)
+        self.merge_timer = QTimer(self)               # dwell before a drop on an icon makes a group
+        self.merge_timer.setSingleShot(True)
+        self.merge_timer.setInterval(MERGE_MS)
+        self.merge_timer.timeout.connect(self._arm_merge)
+        self._filter_timer = QTimer(self)           # debounces live icon-filter previews (sliders, colour picker)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(35)
+        self._filter_timer.timeout.connect(self._apply_filter)
 
         self.anim = QTimer(self)
         self.anim.setInterval(FRAME_MS)
@@ -410,11 +530,11 @@ class Dock(QWidget):
 
     @property
     def gap(self):
-        return max(6, round(self.B * 0.14))
+        return max(6.0, self.B * 0.14)
 
     @property
     def div_w(self):
-        return max(8, round(self.B * 0.2))
+        return max(8.0, self.B * 0.2)
 
     def _radius(self):
         return 2.6 * (self.B + self.gap)
@@ -479,6 +599,7 @@ class Dock(QWidget):
             content += self.div_w + self.gap + self._clock_len() + self.gap
         L = int(content + 2 * self._max_growth(n) + 2 * 40)
         L = min(L, length)
+        L -= L & 1                  # even: (screen - L) // 2 centres exactly, whatever the size
         T = int(EDGE_PAD + self.M + 12 + self._label_room())
         self.L, self.T = L, T
         e = self.edge
@@ -560,6 +681,8 @@ class Dock(QWidget):
     def _clock_len(self):
         if self._clock_round():
             return self.B * 1.08
+        if self._clock_style() == "neon" and not self.vertical:
+            return self.B * dockclock.neon_slot(bool(self.cfg.get("clock_24h", False)))
         return self.B * (CLOCK_WIDE if not self.vertical else CLOCK_TALL)
 
     def _base_len(self, e):
@@ -617,6 +740,10 @@ class Dock(QWidget):
         else:
             offset = (self.L - total) / 2
         offset = min(max(offset, 2.0), max(2.0, self.L - total - 2.0))
+        if not magnify:
+            # at rest (and while resizing) put every slot on a whole pixel, so icons stay
+            # crisp and never alternate between two sub-pixel positions from frame to frame
+            return entries, [(float(round(offset + st)), sz) for st, sz in zip(starts, sizes)]
         return entries, [(offset + st, sz) for st, sz in zip(starts, sizes)]
 
     def _resizing(self):
@@ -797,6 +924,8 @@ class Dock(QWidget):
             ghost = self.drag is not None and self.drag["item"] is e
             p.setOpacity(min(1.0, e.p) * (0.35 if ghost else 1.0))
             self._paint_icon(p, e, u, s, EDGE_PAD + self._bounce_offset(e, now), dpr)
+            if self.drag is not None and self.drag.get("armed") and self.drag.get("mt") is e:
+                self._paint_merge_ring(p, u, s)
             if e.running or e.kind == "run":
                 self._paint_dot(p, u + s / 2)
             p.setOpacity(1.0)
@@ -807,7 +936,7 @@ class Dock(QWidget):
         if self.drag is not None:
             self._paint_dragged(p, dpr)
         elif (hovered is not None and self.hover > 0.5 and self.hover_target > 0 and not self.moving
-              and self.ext_drag is None and not self.preview.isVisible()
+              and not self._resizing() and self.ext_drag is None and not self.preview.isVisible()
               and not (self._previews_on() and hovered[0].hwnds)):
             e, u, s = hovered
             if e.kind == "clock":
@@ -863,9 +992,34 @@ class Dock(QWidget):
         self._apply_geometry()          # round styles use a narrower slot
         self.update()
 
+    def _set_neon(self, hexv):
+        self.cfg["neon_color"] = hexv.lower()
+        dockclock.set_neon(self.cfg["neon_color"])
+        self._save()
+        self.update()
+
+    def _custom_neon(self):
+        old = self.cfg.get("neon_color", dockclock.DEFAULT_NEON)
+        dlg = QColorDialog(QColor(old))
+        dlg.setWindowTitle("Neon color")
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        dlg.setOption(QColorDialog.ColorDialogOption.DontUseNativeDialog, True)
+
+        def live(c):                      # the clock follows the picker while you drag
+            dockclock.set_neon(c.name())
+            self.update()
+        dlg.currentColorChanged.connect(live)
+        dlg.move(self._dialog_pos(dlg))
+        if dlg.exec():
+            self._set_neon(dlg.selectedColor().name())
+        else:
+            dockclock.set_neon(old)
+            self.update()
+
     def _set_clock_24h(self, on):
         self.cfg["clock_24h"] = bool(on)
         self._save()
+        self._apply_geometry()          # the Neon style's slot is narrower without AM/PM
         self.update()
 
     def _paint_icon(self, p, it, u, s, v, dpr):
@@ -890,8 +1044,25 @@ class Dock(QWidget):
         p.setOpacity(0.55 if d["out"] else 0.92)
         self._paint_icon(p, d["item"], u - B / 2, B, v - B / 2, dpr)
         p.setOpacity(1.0)
+        text = None
         if d["out"]:
-            self._paint_label(p, "Remove", u, max(2.0, v - B / 2 - QFontMetrics(self.label_font).height() - 16))
+            text = "Remove"
+        elif d.get("armed") and d.get("mt") is not None:
+            text = ("Add to “%s”" % d["mt"].name) if is_group(d["mt"]) else "Make group"
+        if text:
+            self._paint_label(p, text, u, max(2.0, v - B / 2 - QFontMetrics(self.label_font).height() - 16))
+
+    def _paint_merge_ring(self, p, u, s):
+        r = self._rect(u, EDGE_PAD, s, s).adjusted(-s * 0.06, -s * 0.06, s * 0.06, s * 0.06)
+        path = QPainterPath()
+        path.addRoundedRect(r, s * 0.26, s * 0.26)
+        p.setBrush(QColor(110, 230, 255, 26))
+        for w, a in ((6.0, 40), (3.0, 90)):
+            p.setPen(QPen(QColor(110, 230, 255, a), w))
+            p.drawPath(path)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(210, 248, 255, 230), 1.4))
+        p.drawPath(path)
 
     def _paint_dot(self, p, u):
         d = 5.0
@@ -1053,6 +1224,7 @@ class Dock(QWidget):
                           "B0": self.B, "M0": self.M}
             self.setCursor(Qt.CursorShape.SizeHorCursor if self.vertical else Qt.CursorShape.SizeVerCursor)
             self.clearMask()
+            self._resize_begin()
             return
         if entry is not None and entry.kind == "clock":
             self.press = {"entry": None, "u": u, "v": v, "move": False, "gp": e.globalPosition(), "clock": True}
@@ -1071,14 +1243,37 @@ class Dock(QWidget):
         self.drag = {"item": item, "src": item.kind, "u": 0.0, "v": 0.0, "out": False}
         self._ensure_anim()
 
+    def _merge_target(self, u, v):
+        """The pinned icon (or group) whose centre the dragged icon is resting on, if any."""
+        entries, lay = self._layout()
+        for e, (st, sz) in zip(entries, lay):
+            if e.kind == "pin" and sz > 1 and abs(u - (st + sz / 2)) <= sz * MERGE_ZONE and v <= EDGE_PAD + sz + 8:
+                return e
+        return None
+
+    def _arm_merge(self):
+        d = self.drag
+        if d is not None and d.get("mt") is not None:
+            d["armed"] = True
+            self.update()
+
     def _update_drag(self, u, v):
         d = self.drag
         d["u"], d["v"] = u, v
         if d["src"] == "pin":
-            d["out"] = (v - EDGE_PAD - self.B) > DRAG_OUT
+            d["out"] = (v - EDGE_PAD - self.B) > DRAG_OUT and not is_group(d["item"])
+            mt = None if (d["out"] or is_group(d["item"])) else self._merge_target(u, v)
+            if mt is not None:
+                if d.get("mt") is not mt:            # resting on an icon: keep the gap where it is
+                    d["mt"], d["armed"] = mt, False
+                    self.merge_timer.start()
+            else:
+                if d.get("mt") is not None:
+                    d["mt"], d["armed"] = None, False
+                    self.merge_timer.stop()
             if d["out"]:
                 self._close_gap()
-            else:
+            elif mt is None:
                 self._open_gap(self._insert_index(u))
         else:  # running item: a gap opens only over the pinned section
             if u < self._pinned_zone_end() and (v - EDGE_PAD - self.B) <= DRAG_OUT:
@@ -1090,7 +1285,12 @@ class Dock(QWidget):
     def _finish_drag(self):
         d, self.drag = self.drag, None
         item = d["item"]
-        if d["src"] == "pin":
+        self.merge_timer.stop()
+        if d["src"] == "pin" and not d["out"] and d.get("armed") and d.get("mt") in self.items:
+            self._close_gap()
+            item.p, item.target = 1.0, 1.0
+            self._merge(d["mt"], item)
+        elif d["src"] == "pin":
             if d["out"]:
                 self._close_gap()
                 u, v = self._drag_center(d)
@@ -1111,19 +1311,44 @@ class Dock(QWidget):
         self._ensure_anim()
         self._request_geometry()
 
+    def _resize_sizes(self, B):
+        pr = self.press
+        if pr["M0"] <= pr["B0"]:
+            return B, B                              # magnification was off: keep it off
+        return B, int(min(256, max(B + 16, round(B * pr["M0"] / pr["B0"]))))
+
+    def _resize_begin(self):
+        """Size the window once for the biggest icons this drag can reach.
+
+        While the divider is dragged only the painting changes; the window keeps one fixed
+        size and position, so nothing is resized or moved per mouse event (that is what made
+        the icons shake). The real, tight geometry is applied again on release.
+        """
+        pr = self.press
+        saved = (self.cfg["icon_size"], self.cfg["magnified_size"])
+        B, M = self._resize_sizes(MAX_ICON)
+        self.cfg["icon_size"], self.cfg["magnified_size"] = B, M
+        try:
+            self._apply_geometry()
+        finally:
+            self.cfg["icon_size"], self.cfg["magnified_size"] = saved
+        self.update()
+
     def _resize_drag(self, gp):
         pr = self.press
+        # always measured from the press point in screen coordinates, so it cannot feed back
+        # from the dock moving or resizing under the cursor
         d = {"bottom": pr["gp"].y() - gp.y(), "top": gp.y() - pr["gp"].y(),
              "left": gp.x() - pr["gp"].x(), "right": pr["gp"].x() - gp.x()}[self.edge]
         B = int(max(MIN_ICON, min(MAX_ICON, round(pr["B0"] + d))))
-        if B == self.B:
-            return
-        if pr["M0"] <= pr["B0"]:
-            M = B                                    # magnification was off: keep it off
-        else:
-            M = int(min(256, max(B + 16, round(B * pr["M0"] / pr["B0"]))))
-        self.cfg["icon_size"], self.cfg["magnified_size"] = B, M
-        self._apply_geometry()
+        old = (self.cfg["icon_size"], self.cfg["magnified_size"])
+        while True:
+            self.cfg["icon_size"], self.cfg["magnified_size"] = self._resize_sizes(B)
+            if B <= MIN_ICON or self._base(self._entries())[1] <= self.L - 8:
+                break
+            B -= 1                      # a fast drag can jump past what fits: stop at the biggest that does
+        if (self.cfg["icon_size"], self.cfg["magnified_size"]) != old:
+            self.update()
 
     def mouseMoveEvent(self, e):
         u, v = self._uv(e.position())
@@ -1342,13 +1567,14 @@ class Dock(QWidget):
         """Assign open windows to pinned items; return {exe: info} for the rest."""
         wins = dockwin.list_app_windows(os.getpid())
         self.winmap = {w["hwnd"]: w for w in wins}
-        assigned = {id(it): [] for it in self.items}
-        exes = {id(it): set() for it in self.items}
+        pins = self._all_pins()
+        assigned = {id(it): [] for it in pins}
+        exes = {id(it): set() for it in pins}
         rest = {}
         for w in wins:
             if self._skip_window(w):
                 continue
-            owner = next((it for it in self.items if self._match(it, w)), None)
+            owner = next((it for it in pins if self._match(it, w)), None)
             if owner is not None:
                 assigned[id(owner)].append(w["hwnd"])
                 exes[id(owner)].add(w["exe_raw"])
@@ -1357,14 +1583,32 @@ class Dock(QWidget):
                                               "aumid": w.get("aumid")})
             info["hwnds"].append(w["hwnd"])
         changed = False
-        for it in self.items:
+        for it in pins:
             it.hwnds = assigned[id(it)]
             it.proc_exes = exes[id(it)]
             running = bool(it.hwnds)
             if running != it.running:
                 it.running = running
                 changed = True
+        for g in self.items:
+            if is_group(g) and g.update_running():
+                changed = True
+        if changed and self.group_popup.isVisible():
+            self.group_popup.update()
         return rest, changed
+
+    def _all_pins(self):
+        """Every pinned app, including the apps inside groups."""
+        out = []
+        for it in self.items:
+            out.extend(it.members if is_group(it) else [it])
+        return out
+
+    def _group_of(self, it):
+        for g in self.items:
+            if is_group(g) and it in g.members:
+                return g
+        return None
 
     def _running_item(self, key, info):
         it = self.run_cache.get(key)
@@ -1447,9 +1691,13 @@ class Dock(QWidget):
 
     # ---- launching ---------------------------------------------------------------------
     def _activate(self, it):
+        if is_group(it):
+            self._open_group(it)
+            return
         if it.missing:
             if it.kind == "pin":
                 ans = QMessageBox.question(None, APP_NAME, "Can't find:\n%s\n\nRemove it from the dock?" % it.path)
+                # (works inside a group too: _remove takes it out of its group)
                 if ans == QMessageBox.StandardButton.Yes:
                     self._remove(it)
             return
@@ -1495,7 +1743,7 @@ class Dock(QWidget):
 
     def _known(self, path):
         key = path if (is_url(path) or is_shell_path(path)) else os.path.normcase(os.path.normpath(path))
-        for it in self.items:
+        for it in self._all_pins():
             p = it.path
             other = p if (is_url(p) or is_shell_path(p)) else os.path.normcase(os.path.normpath(p))
             if other.lower() == key.lower():
@@ -1541,6 +1789,11 @@ class Dock(QWidget):
         self._request_geometry()
 
     def _remove(self, it):
+        g = self._group_of(it)
+        if g is not None:
+            g.members.remove(it)
+            self._group_changed(g)
+            return
         if it not in self.items:
             return
         i = self.items.index(it)
@@ -1636,29 +1889,10 @@ class Dock(QWidget):
             it = None                      # the clock gets the plain dock menu
         menu = QMenu(self)
         if it is not None:
-            title = menu.addAction(it.name)
-            title.setEnabled(False)
-            if it.kind == "run":
-                menu.addAction("Keep in Dock").triggered.connect(lambda: self._pin_running(it))
-                if not is_shell_path(it.path):
-                    menu.addAction("Show in Explorer").triggered.connect(lambda: self._reveal(it.path))
+            if is_group(it):
+                self._group_menu(menu, it)
             else:
-                menu.addAction("Open").triggered.connect(lambda: self._activate(it))
-                if not is_shell_path(it.path) and not is_url(it.path):
-                    menu.addAction("Show in Explorer").triggered.connect(lambda: self._reveal(it.path))
-                menu.addAction("Remove from Dock").triggered.connect(lambda: self._remove(it))
-                menu.addSeparator()
-                menu.addAction("Change icon…").triggered.connect(lambda: self._change_icon(it))
-                if it.data.get("icon") and it.data.get("icon") != "system":
-                    menu.addAction("Reset icon").triggered.connect(lambda: self._set_icon(it, None))
-                if it.default_icon and it.data.get("icon") != "system":
-                    menu.addAction("Use Windows icon").triggered.connect(lambda: self._set_icon(it, "system"))
-            if it.hwnds:
-                menu.addSeparator()
-                menu.addAction("Close").triggered.connect(lambda: self._close_app(it))
-                killable = sorted(x for x in it.proc_exes if dockwin.can_end_task(x))
-                if killable:
-                    menu.addAction("End task…").triggered.connect(lambda: self._end_task(it, killable))
+                self._item_menu(menu, it)
             menu.addSeparator()
         menu.addAction("Add app…").triggered.connect(self._add_app_dialog)
         menu.addAction("Add folder…").triggered.connect(self._add_folder_dialog)
@@ -1692,12 +1926,40 @@ class Dock(QWidget):
 
         style_menu = menu.addMenu("Icon style")
         gs = QActionGroup(style_menu)
-        for value, label in (("detailed", "Detailed"), ("simple", "Simple")):
+        for value, label in (("simple", "Simple"), ("original", "Original")):
             a = style_menu.addAction(label)
             a.setCheckable(True)
             a.setChecked(ICON_STYLE == value)
             gs.addAction(a)
             a.triggered.connect(lambda _c=False, value=value: self._set_icon_style(value))
+
+        flt_menu = menu.addMenu("Icon filter")
+        gf = QActionGroup(flt_menu)
+        cur_filter = self.cfg.get("icon_filter", "none")
+        for value, label in dockfilter.FILTERS:
+            a = flt_menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(cur_filter == value)
+            gf.addAction(a)
+            a.triggered.connect(lambda _c=False, value=value: self._set_filter(value))
+        flt_menu.addSeparator()
+        tint_menu = flt_menu.addMenu("Tint color")
+        gt = QActionGroup(tint_menu)
+        cur_tint = str(self.cfg.get("tint_color", dockfilter.DEFAULT_TINT)).lower()
+        for label, hexv in dockfilter.TINT_PRESETS:
+            a = tint_menu.addAction(self._swatch(hexv), label)
+            a.setCheckable(True)
+            a.setChecked(cur_tint == hexv)
+            gt.addAction(a)
+            a.triggered.connect(lambda _c=False, hexv=hexv: self._set_tint(hexv))
+        is_custom = cur_tint not in [h for _l, h in dockfilter.TINT_PRESETS]
+        a = tint_menu.addAction(self._swatch(cur_tint) if is_custom else QIcon(), "Custom…")
+        a.setCheckable(True)
+        a.setChecked(is_custom)
+        gt.addAction(a)
+        a.triggered.connect(lambda _c=False: self._custom_tint())
+        flt_menu.addSeparator()
+        flt_menu.addAction("Adjust…").triggered.connect(self._adjust_filter)
 
         ds_menu = menu.addMenu("Divider style")
         gd = QActionGroup(ds_menu)
@@ -1721,6 +1983,22 @@ class Dock(QWidget):
             a.setChecked(self._clock_style() == value)
             gc.addAction(a)
             a.triggered.connect(lambda _c=False, value=value: self._set_clock_style(value))
+        nc_menu = menu.addMenu("Neon color")
+        nc_menu.setEnabled(self._clock_style() == "neon")      # only the Neon clock uses it
+        gn = QActionGroup(nc_menu)
+        cur_neon = str(self.cfg.get("neon_color", dockclock.DEFAULT_NEON)).lower()
+        for label, hexv in dockclock.NEON_PRESETS:
+            a = nc_menu.addAction(self._swatch(hexv), label)
+            a.setCheckable(True)
+            a.setChecked(cur_neon == hexv)
+            gn.addAction(a)
+            a.triggered.connect(lambda _c=False, hexv=hexv: self._set_neon(hexv))
+        neon_custom = cur_neon not in [h for _l, h in dockclock.NEON_PRESETS]
+        a = nc_menu.addAction(self._swatch(cur_neon) if neon_custom else QIcon(), "Custom…")
+        a.setCheckable(True)
+        a.setChecked(neon_custom)
+        gn.addAction(a)
+        a.triggered.connect(lambda _c=False: self._custom_neon())
         h24 = menu.addAction("24-hour time")
         h24.setCheckable(True)
         h24.setChecked(bool(self.cfg.get("clock_24h", False)))
@@ -1758,11 +2036,208 @@ class Dock(QWidget):
         menu.exec(self._menu_pos(menu, u))
         self._recheck_hover()
 
+    def _item_menu(self, menu, it):
+        """The per-app part of the right-click menu (also used inside a group's popup)."""
+        title = menu.addAction(it.name)
+        title.setEnabled(False)
+        if it.kind == "run":
+            menu.addAction("Keep in Dock").triggered.connect(lambda: self._pin_running(it))
+            if not is_shell_path(it.path):
+                menu.addAction("Show in Explorer").triggered.connect(lambda: self._reveal(it.path))
+        else:
+            menu.addAction("Open").triggered.connect(lambda: self._activate(it))
+            if not is_shell_path(it.path) and not is_url(it.path):
+                menu.addAction("Show in Explorer").triggered.connect(lambda: self._reveal(it.path))
+            menu.addAction("Remove from Dock").triggered.connect(lambda: self._remove(it))
+            if self._group_of(it) is not None:
+                menu.addAction("Move out of group").triggered.connect(lambda: self._move_out_of_group(it))
+            menu.addSeparator()
+            menu.addAction("Change icon…").triggered.connect(lambda: self._change_icon(it))
+            if it.data.get("icon") and it.data.get("icon") != "system":
+                menu.addAction("Reset icon").triggered.connect(lambda: self._set_icon(it, None))
+            if it.default_icon and it.data.get("icon") != "system":
+                menu.addAction("Use Windows icon").triggered.connect(lambda: self._set_icon(it, "system"))
+            skip = menu.addAction("Skip filter")
+            skip.setCheckable(True)
+            skip.setChecked(bool(it.data.get("no_filter")))
+            skip.triggered.connect(lambda on, it=it: self._set_skip_filter(it, bool(on)))
+        if it.hwnds:
+            menu.addSeparator()
+            menu.addAction("Close").triggered.connect(lambda: self._close_app(it))
+            killable = sorted(x for x in it.proc_exes if dockwin.can_end_task(x))
+            if killable:
+                menu.addAction("End task…").triggered.connect(lambda: self._end_task(it, killable))
+
+    # ---- groups ----------------------------------------------------------------------
+    def _group_menu(self, menu, g):
+        title = menu.addAction("%s  (%d apps)" % (g.name, len(g.members)))
+        title.setEnabled(False)
+        menu.addAction("Open").triggered.connect(lambda: self._open_group(g))
+        menu.addAction("Rename group…").triggered.connect(lambda: self._rename_group(g))
+        menu.addAction("Ungroup").triggered.connect(lambda: self._ungroup(g))
+        menu.addAction("Remove group…").triggered.connect(lambda: self._remove_group(g))
+
+    def _entry_u(self, it):
+        entries, lay = self._layout()
+        for e, (st, sz) in zip(entries, lay):
+            if e is it:
+                return st + sz / 2
+        return self.L / 2
+
+    def _open_group(self, g):
+        if g not in self.items:
+            return
+        self._cancel_preview()
+        self._set_hover(0.0)
+        self.group_popup.open_for(g, self._entry_u(g))
+
+    def _on_group_popup_hidden(self):
+        self._recheck_hover()
+        self.update()
+
+    def _activate_member(self, g, m):
+        self._activate(m)
+        if m.bounce_start and g in self.items:
+            g.bounce_start = m.bounce_start          # the group's icon bounces in the dock
+            self._ensure_anim()
+
+    def _new_group_name(self):
+        names = {g.name for g in self.items if is_group(g)}
+        n, name = 1, dockgroup.DEFAULT_NAME
+        while name in names:
+            n += 1
+            name = "%s %d" % (dockgroup.DEFAULT_NAME, n)
+        return name
+
+    def _merge(self, target, item):
+        """Drop item onto target: add it to target's group, or make a new group of the two."""
+        if is_group(target):
+            target.members.append(item)
+            self._group_changed(target)
+            return
+        i = self.items.index(target)
+        g = GroupItem(self._new_group_name(), [target, item])
+        g.p, g.target = target.p, 1.0
+        g.update_running()
+        self.items[i] = g
+        self._save()
+        self._ensure_anim()
+        self._request_geometry()
+
+    def _group_changed(self, g):
+        """Members changed: redraw, save, and dissolve a group left with one app (or none)."""
+        if g in self.items:
+            i = self.items.index(g)
+            if len(g.members) == 1:
+                m = g.members[0]
+                m.p, m.target = 1.0, 1.0
+                self.items[i] = m
+            elif not g.members:
+                del self.items[i]
+                self.gaps.append(Slot("gap", index=i, p=1.0, target=0.0))
+            else:
+                g.invalidate()
+                g.update_running()
+        self._save()
+        self._ensure_anim()
+        self._request_geometry()
+        self.group_popup.refresh()
+        self.update()
+
+    def _ungroup(self, g):
+        if g not in self.items:
+            return
+        if self.group_popup.isVisible():
+            self.group_popup.close()
+        i = self.items.index(g)
+        for m in g.members:
+            m.p, m.target = 1.0, 1.0
+        self.items[i:i + 1] = g.members
+        self._save()
+        self._ensure_anim()
+        self._request_geometry()
+
+    def _remove_group(self, g):
+        if g not in self.items:
+            return
+        box = QMessageBox(QMessageBox.Icon.Question, APP_NAME,
+                          "Remove the group “%s” and its %d apps from the dock?\n\n"
+                          "(The apps themselves aren't touched.)" % (g.name, len(g.members)),
+                          QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        box.button(QMessageBox.StandardButton.Ok).setText("Remove")
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        box.setEscapeButton(QMessageBox.StandardButton.Cancel)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        if box.exec() != QMessageBox.StandardButton.Ok or g not in self.items:
+            return
+        if self.group_popup.isVisible():
+            self.group_popup.close()
+        i = self.items.index(g)
+        del self.items[i]
+        self.gaps.append(Slot("gap", index=i, p=1.0, target=0.0))
+        self._save()
+        self._ensure_anim()
+        self._request_geometry()
+
+    def _rename_group(self, g):
+        dlg = QInputDialog()
+        dlg.setWindowTitle("Rename group")
+        dlg.setLabelText("Group name:")
+        dlg.setTextValue(g.name)
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        dlg.move(self._dialog_pos(dlg))
+        if not dlg.exec():
+            return
+        name = dlg.textValue().strip()
+        if name and g in self.items:
+            g.name = name[:60]
+            self._save()
+            self.group_popup.refresh()
+            self.update()
+
+    def _move_out_of_group(self, m):
+        g = self._group_of(m)
+        if g is None:
+            return
+        g.members.remove(m)
+        m.p, m.target = 0.0, 1.0
+        self.items.insert(self.items.index(g) + 1, m)
+        self._group_changed(g)
+
+    def _group_drag_over(self, gpos):
+        """An app dragged out of a group's popup: open a gap in the pinned section under it."""
+        if gpos is None:
+            self._close_gap()
+            return
+        pos = self.mapFromGlobal(gpos.toPoint())
+        if not self.rect().contains(pos):
+            self._close_gap()
+            return
+        u, v = self._uv(QPointF(pos))
+        if v <= EDGE_PAD + self.M + DROP_SLACK and u < self._pinned_zone_end():
+            self._open_gap(self._insert_index(u))
+        else:
+            self._close_gap()
+
+    def _group_drop_out(self, g, m, gpos):
+        self._group_drag_over(gpos)
+        if self.drag_gap is None or g not in self.items or m not in g.members:
+            self._close_gap()
+            return
+        index, presence = self._take_gap()
+        g.members.remove(m)
+        m.p, m.target = presence or 1.0, 1.0
+        self.items.insert(index, m)
+        self._group_changed(g)
+
     def _menu_pos(self, menu, u):
         """Top-left for the context menu so it opens fully outside the dock's band
         (magnified icons included), aligned with the clicked spot along the dock."""
         menu.ensurePolished()
-        sz = menu.sizeHint()
+        return self._outside_pos(menu.sizeHint(), u)
+
+    def _outside_pos(self, sz, u):
+        """Top-left for a popup of size sz just outside the dock's band (8 px gap), centred on u."""
         gap = 8
         extent = EDGE_PAD + self.M + gap          # distance from the screen edge to the menu
         g = self.geometry()
@@ -1807,7 +2282,8 @@ class Dock(QWidget):
 
     def _set_icon(self, it, value):
         """value: a file name in %APPDATA%\\Dock\\icons, 'system' (Windows icon), or None (default)."""
-        if it not in self.items:
+        g = self._group_of(it)
+        if it not in self.items and g is None:
             return
         data = dict(it.data)
         if value is None:
@@ -1817,6 +2293,10 @@ class Dock(QWidget):
         new = DockItem(data)
         new.p, new.target = it.p, it.target
         new.running, new.hwnds, new.proc_exes = it.running, it.hwnds, it.proc_exes
+        if g is not None:
+            g.members[g.members.index(it)] = new
+            self._group_changed(g)
+            return
         self.items[self.items.index(it)] = new
         self._save()
         self.update()
@@ -1862,6 +2342,99 @@ class Dock(QWidget):
         self._reload_icons()
         self._save()
 
+    # ---- icon filters -------------------------------------------------------------------
+    @staticmethod
+    def _swatch(hexv):
+        pm = QPixmap(14, 14)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(255, 255, 255, 90), 1))
+        p.setBrush(QColor(hexv))
+        p.drawEllipse(1, 1, 12, 12)
+        p.end()
+        return QIcon(pm)
+
+    def _apply_filter(self):
+        """Re-read the filter settings (drops every cached filtered image) and repaint."""
+        dockfilter.configure(self.cfg)
+        self.update()
+        if self.preview.isVisible():
+            self.preview.update()
+
+    def _set_filter(self, name):
+        self.cfg["icon_filter"] = name
+        self._apply_filter()
+        self._save()
+
+    def _set_tint(self, hexv):
+        self.cfg["tint_color"] = hexv.lower()
+        self.cfg["icon_filter"] = "tinted"       # picking a colour means you want it to show
+        self._apply_filter()
+        self._save()
+
+    def _custom_tint(self):
+        old = (self.cfg.get("tint_color"), self.cfg.get("icon_filter"))
+        dlg = QColorDialog(QColor(self.cfg.get("tint_color", dockfilter.DEFAULT_TINT)))
+        dlg.setWindowTitle("Tint color")
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        dlg.setOption(QColorDialog.ColorDialogOption.DontUseNativeDialog, True)
+
+        def live(c):
+            self.cfg["tint_color"] = c.name()
+            self.cfg["icon_filter"] = "tinted"
+            self._filter_timer.start()
+        dlg.currentColorChanged.connect(live)
+        dlg.move(self._dialog_pos(dlg))
+        if dlg.exec():
+            self._set_tint(dlg.selectedColor().name())
+        else:
+            self.cfg["tint_color"], self.cfg["icon_filter"] = old
+            self._apply_filter()
+
+    def _adjust_filter(self):
+        dlg = dockfilter.AdjustDialog(self.cfg)
+        dlg.changed.connect(self._filter_timer.start)      # debounced live preview on the dock
+        dlg.adjustSize()
+        dlg.move(self._dialog_pos(dlg))
+        ok = dlg.exec()
+        self._filter_timer.stop()
+        self._apply_filter()
+        if ok:
+            self._save()
+
+    def _dialog_pos(self, dlg):
+        """Next to the dock (not on top of it) so the live preview stays visible."""
+        dlg.adjustSize()
+        sz = dlg.sizeHint()
+        g = self.geometry()
+        avail = self._screen().availableGeometry()
+        gap = 16
+        if not self.vertical:
+            x = g.center().x() - sz.width() // 2
+            y = g.top() + EDGE_PAD + self.M + gap if self.edge == "top" else g.bottom() - EDGE_PAD - self.M - gap - sz.height()
+        else:
+            y = g.center().y() - sz.height() // 2
+            x = g.left() + EDGE_PAD + self.M + gap if self.edge == "left" else g.right() - EDGE_PAD - self.M - gap - sz.width()
+        x = max(avail.left(), min(x, avail.right() - sz.width()))
+        y = max(avail.top(), min(y, avail.bottom() - sz.height()))
+        return QPoint(int(x), int(y))
+
+    def _set_skip_filter(self, it, on):
+        g = self._group_of(it)
+        if it not in self.items and g is None:
+            return                      # only pinned items can be saved
+        if on:
+            it.data["no_filter"] = True
+        else:
+            it.data.pop("no_filter", None)
+        it._fgen = -1
+        if g is not None:
+            self._group_changed(g)
+            return
+        self._save()
+        self.update()
+
     def _reload_icons(self):
         """Rebuild every item's images for the current style (custom icons keep priority)."""
         def rebuild(old):
@@ -1870,8 +2443,17 @@ class Dock(QWidget):
             new.running, new.hwnds, new.proc_exes = old.running, old.hwnds, old.proc_exes
             new.title, new.bounce_start = old.title, old.bounce_start
             return new
+        def rebuild_any(old):
+            if not is_group(old):
+                return rebuild(old)
+            g = GroupItem(old.name, [rebuild(m) for m in old.members])
+            g.p, g.target, g.bounce_start = old.p, old.target, old.bounce_start
+            g.update_running()
+            return g
         pressed = self.press.get("entry") if self.press else None
-        self.items = [rebuild(it) for it in self.items]
+        if self.group_popup.isVisible():
+            self.group_popup.close()
+        self.items = [rebuild_any(it) for it in self.items]
         self.running = [rebuild(it) for it in self.running]
         self.run_cache.clear()
         for r in self.running:
@@ -1980,13 +2562,13 @@ def main():
     app.setPalette(pal)
     app.setStyleSheet(MENU_QSS)
     cfg = dockconfig.load()
-    set_icon_style(cfg.get("icon_style", "detailed"))
+    set_icon_style(cfg.get("icon_style", "simple"))
+    dockfilter.configure(cfg)
+    dockclock.set_neon(cfg.get("neon_color", dockclock.DEFAULT_NEON))
     try:   # add the new key once, leaving everything else as it was
         with open(dockconfig.CONFIG_PATH, encoding="utf-8-sig") as f:
             raw = json.load(f)
-        if not isinstance(raw, dict) or "icon_style" not in raw or "window_previews" not in raw or "show_clock" not in raw \
-                or "clock_style" not in raw or "clock_24h" not in raw \
-                or "divider_style" not in raw:
+        if not isinstance(raw, dict) or any(k not in raw for k in dockconfig.DEFAULTS):
             dockconfig.save(cfg)
     except Exception:
         pass

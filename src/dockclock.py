@@ -227,7 +227,28 @@ SEGMENTS = {
     "0": "abcdef", "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc",
     "5": "afgcd", "6": "afgedc", "7": "abc", "8": "abcdefg", "9": "abcdfg",
 }
-NEON = QColor(0, 235, 255)
+NEON_PRESETS = (("Electric cyan", "#00ebff"), ("Magenta", "#ff2bd6"), ("Purple", "#a64dff"),
+                ("Green", "#39ff6a"), ("Amber", "#ffb000"), ("Red", "#ff3040"))
+DEFAULT_NEON = "#00ebff"
+NEON = QColor(DEFAULT_NEON)
+
+
+def set_neon(hexv):
+    """Choose the Neon clock colour; the glow, the dim 'off' segments and the AM/PM tint derive from it."""
+    global NEON
+    c = QColor(str(hexv))
+    NEON = c if c.isValid() else QColor(DEFAULT_NEON)
+
+
+def _neon(alpha=255):
+    c = QColor(NEON)
+    c.setAlpha(alpha)
+    return c
+
+
+def _neon_light(amount=0.78, alpha=255):
+    """The colour lightened toward white (core tint and the AM/PM text fill)."""
+    return QColor(*(int(v + (255 - v) * amount) for v in (NEON.red(), NEON.green(), NEON.blue())), alpha)
 
 
 def _seg_polys(x, y, w, h, t):
@@ -255,21 +276,26 @@ def _draw_seg(p, pts, on):
     poly = QPolygonF(pts)
     p.setPen(Qt.PenStyle.NoPen)
     if not on:
-        p.setBrush(QColor(0, 235, 255, 28))
+        p.setBrush(_neon(28))
         p.drawPolygon(poly)
         return
     for wdt, alpha in ((5.0, 35), (3.0, 70)):
-        p.setPen(QPen(QColor(0, 235, 255, alpha), wdt, Qt.PenStyle.SolidLine,
+        p.setPen(QPen(_neon(alpha), wdt, Qt.PenStyle.SolidLine,
                       Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPolygon(poly)
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(NEON)
     p.drawPolygon(poly)
-    p.setBrush(QColor(225, 255, 255, 170))
+    p.setBrush(_neon_light(0.88, 170))
     p.drawPolygon(poly)   # bright core tint
     p.setBrush(NEON)
     p.drawPolygon(poly)
+
+
+def neon_slot(h24):
+    """Clock slot length of the Neon style on a horizontal dock, in icon sizes."""
+    return 2.2 if h24 else 2.5
 
 
 def paint_neon(p, box, now, h24, dpr):
@@ -277,14 +303,14 @@ def paint_neon(p, box, now, h24, dpr):
     across = box.height()
     suffix = "" if h24 else ampm(now)
     # layout: 4 digits + colon, optional small AM/PM column
-    dh = across * 0.62
-    dw = dh * 0.56
+    dh = across * 0.84            # digits + their glow fill about the height of an icon
+    dw = dh * 0.52
     t = dh * 0.16
-    gap = dw * 0.22
+    gap = dw * 0.15
     colon_w = dw * 0.36
-    suffix_w = dw * 0.62 if suffix else 0.0
+    suffix_w = dw * 0.5 if suffix else 0.0
     total = 4 * dw + 3 * gap + colon_w + (gap + suffix_w if suffix else 0.0)
-    k = min(1.0, box.width() * 0.92 / total)
+    k = min(1.0, box.width() * 0.96 / total)
     dw, dh, t, gap, colon_w, suffix_w, total = (v * k for v in (dw, dh, t, gap, colon_w, suffix_w, total))
     x = box.center().x() - total / 2
     y = box.center().y() - dh / 2
@@ -305,7 +331,7 @@ def paint_neon(p, box, now, h24, dpr):
             r = t * 0.55
             for fy in (0.32, 0.68):
                 cpt = QPointF(x + colon_w / 2, y + dh * fy)
-                p.setBrush(QColor(0, 235, 255, 60))
+                p.setBrush(_neon(60))
                 p.drawEllipse(cpt, r * 2.0, r * 2.0)
                 p.setBrush(NEON)
                 p.drawEllipse(cpt, r, r)
@@ -330,8 +356,8 @@ def paint_neon(p, box, now, h24, dpr):
                                  y + dh * (0.40 if i == 0 else 0.78) + fm.ascent() * 0.35), f, ch)
         p.setPen(Qt.PenStyle.NoPen)
         for wdt, alpha in ((3.0, 40), (1.5, 80)):
-            p.strokePath(path, QPen(QColor(0, 235, 255, alpha), wdt))
-        p.fillPath(path, QColor(200, 255, 255))
+            p.strokePath(path, QPen(_neon(alpha), wdt))
+        p.fillPath(path, _neon_light())
 
 
 # ---- 4. Orbit rings --------------------------------------------------------------------

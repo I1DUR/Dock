@@ -1,4 +1,4 @@
-"""Dock configuration: %APPDATA%\Dock\config.json"""
+r"""Dock configuration: %APPDATA%\Dock\config.json"""
 import json
 import os
 
@@ -19,12 +19,18 @@ DEFAULTS = {
     "screen": None,      # QScreen.name(), e.g. "\\\\.\\DISPLAY1"; None = primary
     "edge": "bottom",
     "items": None,       # None = seed with defaults on first run
-    "icon_style": "detailed",   # themed icon set: "detailed" or "simple"
+    "icon_style": "simple",     # "simple" (Dock's themed icons) or "original" (Windows' own icons); an old "detailed" loads as "simple"
     "divider_style": "standard",  # divider look: "standard" or "cosmic"
     "show_clock": True,         # clock at the far end of the dock
     "clock_style": "base",      # base, galaxy, neon or orbit
     "clock_24h": False,         # 24-hour time on the clock
     "window_previews": True,    # hover an icon to see live thumbnails of its windows
+    "icon_filter": "none",      # none, tinted, dark, mono or glow
+    "neon_color": "#00ebff",    # colour of the Neon clock
+    "tint_color": "#6ee6ff",    # colour used by the Tinted filter
+    "filter_brightness": 100,   # percent, 50-150 (any filter)
+    "filter_saturation": 100,   # percent, 0-200 (any filter)
+    "filter_strength": 100,     # percent, 0-100 (Tinted and Dark)
 }
 
 SETTINGS_APP = "shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
@@ -54,6 +60,27 @@ def seed_items():
     return items
 
 
+def _is_pin(i):
+    return isinstance(i, dict) and i.get("kind") != "group" and isinstance(i.get("path"), str) and bool(i["path"])
+
+
+def _clean_item(i):
+    """A pinned app as-is, or a group {"kind": "group", "name": str, "items": [apps]}.
+
+    Groups are the only new shape; configs without them load exactly as before. A group with a
+    single valid app becomes that app, and an empty one is dropped.
+    """
+    if isinstance(i, dict) and i.get("kind") == "group":
+        members = [m for m in i.get("items") or [] if _is_pin(m)] if isinstance(i.get("items"), list) else []
+        if not members:
+            return None
+        if len(members) == 1:
+            return members[0]
+        name = i.get("name") if isinstance(i.get("name"), str) and i["name"].strip() else "Group"
+        return {"kind": "group", "name": name, "items": members}
+    return i if _is_pin(i) else None
+
+
 def _clean(cfg):
     out = dict(DEFAULTS)
     out.update({k: v for k, v in cfg.items() if k in DEFAULTS})
@@ -65,8 +92,21 @@ def _clean(cfg):
         out["magnified_size"] = max(24, min(256, int(out["magnified_size"])))
     except (TypeError, ValueError):
         out["magnified_size"] = DEFAULTS["magnified_size"]
-    if out["icon_style"] not in ("detailed", "simple"):
-        out["icon_style"] = "detailed"
+    if out["icon_style"] not in ("simple", "original"):
+        out["icon_style"] = "simple"      # also maps the removed "detailed" style
+    if out["icon_filter"] not in ("none", "tinted", "dark", "mono", "glow"):
+        out["icon_filter"] = "none"
+    if not (isinstance(out["neon_color"], str) and len(out["neon_color"]) == 7 and out["neon_color"][0] == "#"
+            and all(c in "0123456789abcdefABCDEF" for c in out["neon_color"][1:])):
+        out["neon_color"] = DEFAULTS["neon_color"]
+    if not (isinstance(out["tint_color"], str) and len(out["tint_color"]) == 7 and out["tint_color"][0] == "#"
+            and all(c in "0123456789abcdefABCDEF" for c in out["tint_color"][1:])):
+        out["tint_color"] = DEFAULTS["tint_color"]
+    for key, lo, hi in (("filter_brightness", 50, 150), ("filter_saturation", 0, 200), ("filter_strength", 0, 100)):
+        try:
+            out[key] = max(lo, min(hi, int(out[key])))
+        except (TypeError, ValueError):
+            out[key] = DEFAULTS[key]
     out["window_previews"] = bool(out["window_previews"])
     out["show_clock"] = bool(out["show_clock"])
     if out["divider_style"] not in ("standard", "cosmic"):
@@ -80,7 +120,7 @@ def _clean(cfg):
         out["screen"] = None
     if out["items"] is not None:
         if isinstance(out["items"], list):
-            out["items"] = [i for i in out["items"] if isinstance(i, dict) and isinstance(i.get("path"), str) and i["path"]]
+            out["items"] = [c for c in (_clean_item(i) for i in out["items"]) if c is not None]
         else:
             out["items"] = None
     return out
