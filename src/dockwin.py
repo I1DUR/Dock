@@ -652,3 +652,63 @@ def end_task(exe):
                 kernel32.CloseHandle(h)
         _pid_cache.pop(pid, None)
     return n
+
+
+# --- DWM live thumbnails (window previews) ------------------------------------------
+class DWM_THUMBNAIL_PROPERTIES(ctypes.Structure):
+    _fields_ = [("dwFlags", wt.DWORD), ("rcDestination", RECT), ("rcSource", RECT),
+                ("opacity", ctypes.c_ubyte), ("fVisible", wt.BOOL), ("fSourceClientAreaOnly", wt.BOOL)]
+
+
+dwmapi.DwmRegisterThumbnail.argtypes = [wt.HWND, wt.HWND, ctypes.POINTER(ctypes.c_void_p)]
+dwmapi.DwmRegisterThumbnail.restype = HRESULT
+dwmapi.DwmUnregisterThumbnail.argtypes = [ctypes.c_void_p]
+dwmapi.DwmUnregisterThumbnail.restype = HRESULT
+dwmapi.DwmUpdateThumbnailProperties.argtypes = [ctypes.c_void_p, ctypes.POINTER(DWM_THUMBNAIL_PROPERTIES)]
+dwmapi.DwmUpdateThumbnailProperties.restype = HRESULT
+dwmapi.DwmQueryThumbnailSourceSize.argtypes = [ctypes.c_void_p, ctypes.POINTER(SIZE)]
+dwmapi.DwmQueryThumbnailSourceSize.restype = HRESULT
+
+
+def thumb_register(dest_hwnd, src_hwnd):
+    """Register a DWM live thumbnail of src drawn inside dest. Returns a handle or None."""
+    h = ctypes.c_void_p()
+    if dwmapi.DwmRegisterThumbnail(dest_hwnd, src_hwnd, ctypes.byref(h)) != 0 or not h.value:
+        return None
+    return h.value
+
+
+def thumb_size(handle):
+    sz = SIZE()
+    if dwmapi.DwmQueryThumbnailSourceSize(handle, ctypes.byref(sz)) != 0:
+        return 0, 0
+    return sz.cx, sz.cy
+
+
+def thumb_update(handle, left, top, right, bottom, visible=True):
+    props = DWM_THUMBNAIL_PROPERTIES()
+    props.dwFlags = 0x1 | 0x4 | 0x8       # RECTDESTINATION | OPACITY | VISIBLE
+    props.rcDestination = RECT(int(left), int(top), int(right), int(bottom))
+    props.opacity = 255
+    props.fVisible = bool(visible)
+    props.fSourceClientAreaOnly = False
+    return dwmapi.DwmUpdateThumbnailProperties(handle, ctypes.byref(props)) == 0
+
+
+def thumb_unregister(handle):
+    if handle:
+        dwmapi.DwmUnregisterThumbnail(handle)
+
+
+dwmapi.DwmSetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+dwmapi.DwmSetWindowAttribute.restype = HRESULT
+
+
+def set_window_attr(hwnd, attr, value):
+    v = ctypes.c_int(value)
+    return dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4) == 0
+
+
+def round_corners(hwnd):
+    """Windows 11 rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = ROUND)."""
+    return set_window_attr(hwnd, 33, 2)

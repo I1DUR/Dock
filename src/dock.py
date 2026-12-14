@@ -11,16 +11,24 @@ import sys
 import time
 from urllib.parse import urlparse
 
-from PyQt6.QtCore import Qt, QTimer, QRectF, QPointF, QRect
+from datetime import datetime
+
+from PyQt6.QtCore import Qt, QTimer, QRectF, QPointF, QRect, QPoint, QLocale, QDate
 from PyQt6.QtGui import (QActionGroup, QColor, QCursor, QFont, QFontMetrics, QGuiApplication,
-                         QIcon, QImage, QPainter, QPainterPath, QPalette, QPen, QRegion)
+                         QBrush, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QRadialGradient, QRegion,
+                         QTransform)
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox, QStyle, QWidget
 
 import dockconfig
 import dockwin
+from dockpreview import PreviewPopup
+import dockclock
 
 APP_NAME = "Dock"
+CLOCK_WIDE = 1.4       # clock slot length, in icon sizes, on a horizontal dock
+CLOCK_TALL = 1.15      # ... on a vertical dock
 EDGE_PAD = 14          # room between the screen edge and the icons (running dots live here)
+PREVIEW_DELAY_MS = 400   # hover time before the window-preview popup appears
 POLL_MS = 2000         # running-app / fullscreen poll; the only timer active while idle
 FRAME_MS = 16
 LEVELS = (256, 192, 128, 96, 72, 48, 32)
@@ -166,6 +174,17 @@ class Slot:
         self.index = index
         self.p = p
         self.target = target
+
+
+class ClockSlot:
+    """The clock at the far end of the dock: not an app, can't be moved or removed."""
+    kind = "clock"
+    p = 1.0
+    target = 1.0
+    bounce_start = None
+    running = False
+    hwnds = ()
+    missing = False
 
 
 class DockItem:
@@ -327,6 +346,12 @@ class Dock(QWidget):
         self.run_cache = {}                                 # exe -> DockItem (icons are cached)
         self.gaps = []                                      # insertion gaps (Slot)
         self.divider = Slot("div", p=1.0, target=1.0)   # like the macOS Trash divider: always there
+        self.divider2 = Slot("div", p=1.0, target=1.0)  # between the running apps and the clock
+        self.clock = ClockSlot()
+        self.clock_timer = QTimer(self)
+        self.clock_timer.setSingleShot(True)
+        self.clock_timer.timeout.connect(self._clock_tick)
+        self.clock_text = None
         self.poofs = []
         self.hover = 0.0
         self.hover_target = 0.0
@@ -337,10 +362,18 @@ class Dock(QWidget):
         self.ext_drag = None      # external (Explorer) drag: list of paths
         self.moving = False
         self.div_hot = False
+        self.cosmic_cache = {}
         self.hidden_for_fullscreen = False
         self.geom_pending = False
         self.label_font = QFont("Segoe UI", 10)
         self.L = self.T = 100
+        self.winmap = {}                      # hwnd -> window info from the last scan (for previews)
+        self.pv_target = None                 # icon the cursor is resting on, waiting for the hover delay
+        self.pv_timer = QTimer(self)
+        self.pv_timer.setSingleShot(True)
+        self.pv_timer.setInterval(PREVIEW_DELAY_MS)
+        self.pv_timer.timeout.connect(self._show_preview)
+        self.preview = PreviewPopup(self)
 
         self.anim = QTimer(self)
         self.anim.setInterval(FRAME_MS)
@@ -442,6 +475,8 @@ class Dock(QWidget):
         nrun = sum(1 for r in self.running if r.target > 0)
         n = len(self.items) + nrun + 1          # +1 spare slot for an insertion gap
         content = n * (self.B + self.gap) + self.div_w + self.gap
+        if self._clock_on():
+            content += self.div_w + self.gap + self._clock_len() + self.gap
         L = int(content + 2 * self._max_growth(n) + 2 * 40)
         L = min(L, length)
         T = int(EDGE_PAD + self.M + 12 + self._label_room())
@@ -507,10 +542,35 @@ class Dock(QWidget):
                 out.append(self.items[k])
         out.append(self.divider)
         out.extend(self.running)
+        if self._clock_on():
+            out.append(self.divider2)
+            out.append(self.clock)
         return out
 
+    def _clock_on(self):
+        return bool(self.cfg.get("show_clock", True))
+
+    def _clock_style(self):
+        st = self.cfg.get("clock_style", "base")
+        return st if st in dockclock.STYLE_IDS else "base"
+
+    def _clock_round(self):
+        return self._clock_style() in ("galaxy", "orbit")
+
+    def _clock_len(self):
+        if self._clock_round():
+            return self.B * 1.08
+        return self.B * (CLOCK_WIDE if not self.vertical else CLOCK_TALL)
+
+    def _base_len(self, e):
+        if e.kind == "div":
+            return self.div_w
+        if e.kind == "clock":
+            return self._clock_len()
+        return self.B
+
     def _w(self, e):
-        return (self.div_w if e.kind == "div" else self.B) * e.p
+        return self._base_len(e) * e.p
 
     def _base(self, entries):
         starts, u = [], 0.0
@@ -534,7 +594,7 @@ class Dock(QWidget):
             bw = self._w(e)
             if magnify and e.kind != "div":
                 f = self._falloff(abs(self.mouse_u - (bs + bw / 2)))
-                sizes.append((self.B + (self.M - self.B) * f * h) * e.p)
+                sizes.append(bw + (self.M - self.B) * f * h * e.p * (self._base_len(e) / self.B))
             else:
                 sizes.append(bw)
         starts, u = [], 0.0
@@ -565,8 +625,8 @@ class Dock(QWidget):
     def _on_divider(self, u, v):
         entries, lay = self._layout()
         for e, (st, sz) in zip(entries, lay):
-            if e.kind == "div":
-                return st - DIV_HIT <= u <= st + sz + DIV_HIT and v <= EDGE_PAD + self.B + 6
+            if e.kind == "div" and st - DIV_HIT <= u <= st + sz + DIV_HIT and v <= EDGE_PAD + self.B + 6:
+                return True
         return False
 
     def _entry_at(self, u, v):
@@ -574,6 +634,8 @@ class Dock(QWidget):
         half = self.gap / 2
         for e, (st, sz) in zip(entries, lay):
             if e.kind in ("pin", "run") and st - half <= u <= st + sz + half and v <= EDGE_PAD + sz + 6:
+                return e
+            if e.kind == "clock" and st - half <= u <= st + sz + half and v <= EDGE_PAD + self.B * sz / self._base_len(e) + 6:
                 return e
         return None
 
@@ -639,7 +701,7 @@ class Dock(QWidget):
     def _animating(self):
         if self.hover != self.hover_target or self.poofs:
             return True
-        for e in self.items + self.running + self.gaps + [self.divider]:
+        for e in self.items + self.running + self.gaps + [self.divider, self.divider2]:
             if e.p != e.target:
                 return True
         return any(i.bounce_start for i in self.items)
@@ -691,7 +753,7 @@ class Dock(QWidget):
     def _tick(self):
         diff = self.hover_target - self.hover
         self.hover = self.hover_target if abs(diff) < 0.01 else self.hover + diff * 0.28
-        for e in self.items + self.running + self.gaps + [self.divider]:
+        for e in self.items + self.running + self.gaps + [self.divider, self.divider2]:
             self._approach(e)
         self.gaps = [g for g in self.gaps if g.p > 0 or g.target > 0]
         gone = [r for r in self.running if r.p <= 0 and r.target <= 0]
@@ -727,6 +789,11 @@ class Dock(QWidget):
                 continue
             if e.kind == "gap" or s <= 0.5:
                 continue
+            if e.kind == "clock":
+                self._paint_clock(p, u, s)
+                if self.mouse_u is not None and u - self.gap / 2 <= self.mouse_u <= u + s + self.gap / 2:
+                    hovered = (e, u, s)
+                continue
             ghost = self.drag is not None and self.drag["item"] is e
             p.setOpacity(min(1.0, e.p) * (0.35 if ghost else 1.0))
             self._paint_icon(p, e, u, s, EDGE_PAD + self._bounce_offset(e, now), dpr)
@@ -740,9 +807,66 @@ class Dock(QWidget):
         if self.drag is not None:
             self._paint_dragged(p, dpr)
         elif (hovered is not None and self.hover > 0.5 and self.hover_target > 0 and not self.moving
-              and self.ext_drag is None):
+              and self.ext_drag is None and not self.preview.isVisible()
+              and not (self._previews_on() and hovered[0].hwnds)):
             e, u, s = hovered
-            self._paint_label(p, self._label_text(e), u + s / 2, EDGE_PAD + s + 10 + self._bounce_offset(e, now))
+            if e.kind == "clock":
+                self._paint_label(p, self._clock_full_date(), u + s / 2, EDGE_PAD + self.B * s / self._clock_len() + 10)
+            else:
+                self._paint_label(p, self._label_text(e), u + s / 2, EDGE_PAD + s + 10 + self._bounce_offset(e, now))
+
+    # ---- clock ---------------------------------------------------------------------
+    @staticmethod
+    def _clock_full_date():
+        return dockclock.full_date()
+
+    def _paint_clock(self, p, u, s):
+        across = self.B * s / self._clock_len()
+        box = self._rect(u, EDGE_PAD, s, across)
+        dockclock.paint(p, box, self._clock_style(), bool(self.cfg.get("clock_24h", False)),
+                        self.devicePixelRatioF())
+
+    def _clock_tick(self):
+        self._clock_sync()
+        self._arm_clock()
+
+    def _arm_clock(self):
+        if not self._clock_on():
+            self.clock_timer.stop()
+            return
+        now = datetime.now()
+        ms = (60 - now.second) * 1000 - now.microsecond // 1000 + 40
+        self.clock_timer.start(max(250, ms))
+
+    def _clock_sync(self):
+        """Redraw if the displayed minute changed (also catches sleep/resume and clock changes)."""
+        if not self._clock_on():
+            return
+        now = datetime.now()
+        key = (now.hour, now.minute, now.date())
+        if key != self.clock_text:
+            self.clock_text = key
+            self.update()
+        # keep the minute alignment after sleep or a clock change
+        if not self.clock_timer.isActive():
+            self._arm_clock()
+
+    def _set_clock(self, on):
+        self.cfg["show_clock"] = on
+        self._save()
+        self._arm_clock()
+        self._apply_geometry()
+
+    def _set_clock_style(self, style):
+        self.cfg["clock_style"] = style
+        self._save()
+        self._apply_geometry()          # round styles use a narrower slot
+        self.update()
+
+    def _set_clock_24h(self, on):
+        self.cfg["clock_24h"] = bool(on)
+        self._save()
+        self.update()
 
     def _paint_icon(self, p, it, u, s, v, dpr):
         r = self._rect(u, v, s, s)
@@ -776,7 +900,98 @@ class Dock(QWidget):
         p.setBrush(QColor(245, 245, 245, 235))
         p.drawEllipse(r)
 
+    def _divider_style(self):
+        st = self.cfg.get("divider_style", "standard")
+        return st if st in ("standard", "cosmic") else "standard"
+
+    def _set_divider_style(self, style):
+        self.cfg["divider_style"] = style
+        self._save()
+        self.update()
+
+    def _cosmic_divider(self, hot):
+        # Cosmic divider image (vertical streak), cached per size / dpr / hover state.
+        dpr = self.devicePixelRatioF()
+        key = (round(self.B, 1), dpr, bool(hot))
+        img = self.cosmic_cache.get(key)
+        if img is not None:
+            return img
+        if len(self.cosmic_cache) > 16:
+            self.cosmic_cache.clear()
+        B = float(self.B)
+        length = B * 0.92
+        across = B * 0.62                      # room for the glow and the sparkle
+        pad = 2.0
+        W, H = across + 2 * pad, length + 2 * pad
+        img = QImage(max(1, int(math.ceil(W * dpr))), max(1, int(math.ceil(H * dpr))),
+                     QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(0)
+        img.setDevicePixelRatio(dpr)
+        q = QPainter(img)
+        q.setRenderHints(QPainter.RenderHint.Antialiasing)
+        cx = W / 2
+        top = pad
+        boost = 1.35 if hot else 1.0
+
+        def grad(alpha_scale):
+            # transparent tips, purple ends, cyan middle
+            g = QLinearGradient(QPointF(0, top), QPointF(0, top + length))
+            a = lambda v: int(min(255, v * alpha_scale))
+            g.setColorAt(0.0, QColor(150, 90, 230, 0))
+            g.setColorAt(0.14, QColor(150, 90, 230, a(200)))
+            g.setColorAt(0.5, QColor(110, 230, 255, a(255)))
+            g.setColorAt(0.86, QColor(150, 90, 230, a(200)))
+            g.setColorAt(1.0, QColor(150, 90, 230, 0))
+            return g
+
+        core = max(1.6, B * 0.038)
+        q.setPen(Qt.PenStyle.NoPen)
+        for mult, alpha in ((5.0, 16), (3.4, 26), (2.2, 42)):
+            w = core * mult
+            q.setBrush(QBrush(grad(alpha / 255.0 * boost * 1.6)))
+            q.drawRoundedRect(QRectF(cx - w / 2, top, w, length), w / 2, w / 2)
+        q.setBrush(QBrush(grad(min(1.0, 0.95 * boost))))
+        q.drawRoundedRect(QRectF(cx - core / 2, top, core, length), core / 2, core / 2)
+        wi = core * 0.45
+        q.setBrush(QColor(235, 250, 255, int(min(255, 150 * boost))))
+        q.drawRoundedRect(QRectF(cx - wi / 2, top + length * 0.3, wi, length * 0.4), wi / 2, wi / 2)
+
+        def sparkle(x, y, r):
+            glow = QRadialGradient(QPointF(x, y), r * 2.2)
+            glow.setColorAt(0.0, QColor(110, 230, 255, int(min(255, 150 * boost))))
+            glow.setColorAt(1.0, QColor(110, 230, 255, 0))
+            q.setPen(Qt.PenStyle.NoPen)
+            q.setBrush(glow)
+            q.drawEllipse(QPointF(x, y), r * 2.2, r * 2.2)
+            path = QPainterPath()
+            k = r * 0.22
+            path.moveTo(x, y - r)
+            path.quadTo(x + k, y - k, x + r, y)
+            path.quadTo(x + k, y + k, x, y + r)
+            path.quadTo(x - k, y + k, x - r, y)
+            path.quadTo(x - k, y - k, x, y - r)
+            q.fillPath(path, QColor(255, 255, 255, 255))
+
+        mid = top + length / 2
+        sparkle(cx, mid, max(3.0, B * 0.13))
+        for dx, dy, rr in ((-B * 0.16, -length * 0.22, B * 0.035), (B * 0.17, length * 0.24, B * 0.028)):
+            q.setBrush(QColor(200, 230, 255, 150))
+            q.drawEllipse(QPointF(cx + dx, mid + dy), max(0.6, rr), max(0.6, rr))
+        q.end()
+        self.cosmic_cache[key] = img
+        return img
+
     def _paint_divider(self, p, u, presence, hot=False):
+        if self._divider_style() == "cosmic":
+            img = self._cosmic_divider(hot)
+            dpr = img.devicePixelRatio()
+            w, h = img.width() / dpr, img.height() / dpr
+            center_v = EDGE_PAD + self.B / 2
+            r = self._rect(u - w / 2, center_v - h / 2, w, h)
+            p.setOpacity(min(1.0, presence))
+            p.drawImage(r, img)
+            p.setOpacity(1.0)
+            return
         top = EDGE_PAD + self.B * 0.08
         length = self.B * 0.84
         w = 4.0 if hot else 3.0
@@ -826,6 +1041,7 @@ class Dock(QWidget):
 
     # ---- mouse --------------------------------------------------------------------
     def mousePressEvent(self, e):
+        self._cancel_preview()
         if e.button() != Qt.MouseButton.LeftButton:
             return
         u, v = self._uv(e.position())
@@ -836,6 +1052,10 @@ class Dock(QWidget):
             self.press = {"resize": True, "entry": None, "move": False, "gp": e.globalPosition(),
                           "B0": self.B, "M0": self.M}
             self.setCursor(Qt.CursorShape.SizeHorCursor if self.vertical else Qt.CursorShape.SizeVerCursor)
+            self.clearMask()
+            return
+        if entry is not None and entry.kind == "clock":
+            self.press = {"entry": None, "u": u, "v": v, "move": False, "gp": e.globalPosition(), "clock": True}
             self.clearMask()
             return
         move = bool(mods & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier)) or entry is None
@@ -931,7 +1151,11 @@ class Dock(QWidget):
                 self.setCursor(Qt.CursorShape.SizeHorCursor if self.vertical else Qt.CursorShape.SizeVerCursor)
             else:
                 self.unsetCursor()
-        self._set_hover(1.0 if self._in_band(u, v) else 0.0)
+        inband = self._in_band(u, v)
+        if inband:
+            self._clock_sync()
+        self._hover_entry(self._entry_at(u, v) if inband else None)
+        self._set_hover(1.0 if inband else 0.0)
         self.update()
 
     def mouseReleaseEvent(self, e):
@@ -960,11 +1184,21 @@ class Dock(QWidget):
         self._recheck_hover()
         self.update()
 
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._clock_sync()
+        self._arm_clock()
+
     def leaveEvent(self, e):
         if self.press is None:
             self.div_hot = False
             self.unsetCursor()
-            self._set_hover(0.0)
+            self.pv_timer.stop()
+            self.pv_target = None
+            if self.preview.isVisible():
+                self.preview.schedule_hide()       # the cursor may be heading into the popup
+            else:
+                self._set_hover(0.0)
             self.update()
 
     def _recheck_hover(self):
@@ -987,6 +1221,84 @@ class Dock(QWidget):
             self.cfg["edge"] = edge
             self.cfg["screen"] = scr.name()
             self._apply_geometry()
+
+    # ---- window previews -----------------------------------------------------------------
+    def _previews_on(self):
+        return bool(self.cfg.get("window_previews", True))
+
+    def _wins_for(self, it):
+        out = []
+        for h in sorted(it.hwnds):
+            w = self.winmap.get(h)
+            if w:
+                out.append({"hwnd": h, "title": w["title"], "iconic": w["iconic"]})
+        return out
+
+    def _hover_entry(self, e):
+        if (not self._previews_on() or self.press is not None or self.drag is not None or self.moving
+                or self.ext_drag is not None or self.hidden_for_fullscreen):
+            e = None
+        if e is not None and not e.hwnds:
+            e = None
+        visible = self.preview.isVisible()
+        if e is None:
+            self.pv_timer.stop()
+            self.pv_target = None
+            if visible:
+                self.preview.schedule_hide()
+            return
+        self.preview.cancel_hide()
+        if visible:
+            if e is not self.preview.entry:
+                self.pv_target = e
+                self._show_preview()               # sliding along the dock: switch straight away
+        elif e is not self.pv_target:
+            self.pv_target = e
+            self.pv_timer.start()
+
+    def _show_preview(self):
+        e = self.pv_target
+        if e is None or not self._previews_on() or not e.hwnds:
+            return
+        if self.press is not None or self.drag is not None or self.moving or self.ext_drag is not None:
+            return
+        wins = self._wins_for(e)
+        if not wins:
+            return
+        entries, lay = self._layout()
+        for en, (st, sz) in zip(entries, lay):
+            if en is e:
+                r = self._rect(st, EDGE_PAD, sz, self.M).toRect()      # icon at its fully magnified size
+                anchor = QRect(self.mapToGlobal(r.topLeft()), r.size())
+                self.preview.show_for(e, anchor, self.edge, self._screen().availableGeometry(), wins)
+                return
+
+    def _refresh_preview(self):
+        # live update while the popup is open (its timer only runs then)
+        pv = self.preview
+        e = pv.entry
+        if not pv.isVisible() or e is None:
+            return
+        self._poll()
+        if e.target <= 0 or not e.hwnds:
+            pv.hide_popup()
+            return
+        wins = self._wins_for(e)
+        if wins:
+            pv.set_windows(wins)
+        else:
+            pv.hide_popup()
+
+    def _on_preview_hidden(self):
+        self.pv_target = None
+        self._recheck_hover()
+        self.update()
+
+    def _cancel_preview(self):
+        self.pv_timer.stop()
+        self.pv_target = None
+        if self.preview.isVisible():
+            self.preview.hide_popup()
 
     # ---- windows & running apps ------------------------------------------------------
     @staticmethod
@@ -1029,6 +1341,7 @@ class Dock(QWidget):
     def _scan(self):
         """Assign open windows to pinned items; return {exe: info} for the rest."""
         wins = dockwin.list_app_windows(os.getpid())
+        self.winmap = {w["hwnd"]: w for w in wins}
         assigned = {id(it): [] for it in self.items}
         exes = {id(it): set() for it in self.items}
         rest = {}
@@ -1110,6 +1423,7 @@ class Dock(QWidget):
             self._ensure_anim()
             self._request_geometry()
         self._fullscreen_check()
+        self._clock_sync()
         if changed or structure:
             self.update()
 
@@ -1120,6 +1434,7 @@ class Dock(QWidget):
         except Exception:
             full = False
         if full and self.isVisible():
+            self._cancel_preview()
             self.hidden_for_fullscreen = True
             self.hide()
         elif not full and self.hidden_for_fullscreen:
@@ -1127,6 +1442,8 @@ class Dock(QWidget):
             self.show()
         elif self.isVisible():
             dockwin.set_topmost(hwnd)
+            if self.preview.isVisible():
+                dockwin.set_topmost(int(self.preview.winId()))     # keep the popup above the dock
 
     # ---- launching ---------------------------------------------------------------------
     def _activate(self, it):
@@ -1312,8 +1629,11 @@ class Dock(QWidget):
 
     # ---- context menu ---------------------------------------------------------------
     def contextMenuEvent(self, e):
+        self._cancel_preview()
         u, v = self._uv(QPointF(e.pos()))
         it = self._entry_at(u, v)
+        if it is not None and it.kind == "clock":
+            it = None                      # the clock gets the plain dock menu
         menu = QMenu(self)
         if it is not None:
             title = menu.addAction(it.name)
@@ -1379,6 +1699,38 @@ class Dock(QWidget):
             gs.addAction(a)
             a.triggered.connect(lambda _c=False, value=value: self._set_icon_style(value))
 
+        ds_menu = menu.addMenu("Divider style")
+        gd = QActionGroup(ds_menu)
+        for value, label in (("standard", "Standard"), ("cosmic", "Cosmic")):
+            a = ds_menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self._divider_style() == value)
+            gd.addAction(a)
+            a.triggered.connect(lambda _c=False, value=value: self._set_divider_style(value))
+
+        ck = menu.addAction("Show clock")
+        ck.setCheckable(True)
+        ck.setChecked(self._clock_on())
+        ck.triggered.connect(lambda on: self._set_clock(bool(on)))
+
+        cs_menu = menu.addMenu("Clock style")
+        gc = QActionGroup(cs_menu)
+        for value, label in dockclock.STYLES:
+            a = cs_menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self._clock_style() == value)
+            gc.addAction(a)
+            a.triggered.connect(lambda _c=False, value=value: self._set_clock_style(value))
+        h24 = menu.addAction("24-hour time")
+        h24.setCheckable(True)
+        h24.setChecked(bool(self.cfg.get("clock_24h", False)))
+        h24.triggered.connect(lambda on: self._set_clock_24h(bool(on)))
+
+        pv = menu.addAction("Window previews")
+        pv.setCheckable(True)
+        pv.setChecked(self._previews_on())
+        pv.triggered.connect(lambda on: self._set_previews(bool(on)))
+
         mag_menu = menu.addMenu("Magnified size")
         g2 = QActionGroup(mag_menu)
         off = mag_menu.addAction("Off")
@@ -1403,8 +1755,35 @@ class Dock(QWidget):
         menu.addAction("Quit Dock").triggered.connect(QApplication.instance().quit)
 
         self._set_hover(0.0)
-        menu.exec(e.globalPos())
+        menu.exec(self._menu_pos(menu, u))
         self._recheck_hover()
+
+    def _menu_pos(self, menu, u):
+        """Top-left for the context menu so it opens fully outside the dock's band
+        (magnified icons included), aligned with the clicked spot along the dock."""
+        menu.ensurePolished()
+        sz = menu.sizeHint()
+        gap = 8
+        extent = EDGE_PAD + self.M + gap          # distance from the screen edge to the menu
+        g = self.geometry()
+        pt = self.mapToGlobal(self._rect(u, 0, 0, 0).topLeft().toPoint())
+        along = pt.x() if not self.vertical else pt.y()
+        avail = self._screen().availableGeometry()
+        if not self.vertical:
+            x = along - sz.width() // 2
+            x = max(avail.left(), min(x, avail.right() - sz.width() + 1))
+            if self.edge == "top":
+                y = g.top() + extent
+            else:
+                y = g.bottom() + 1 - extent - sz.height()
+            return QPoint(int(x), int(y))
+        y = along - sz.height() // 2
+        y = max(avail.top(), min(y, avail.bottom() - sz.height() + 1))
+        if self.edge == "left":
+            x = g.left() + extent
+        else:
+            x = g.right() + 1 - extent - sz.width()
+        return QPoint(int(x), int(y))
 
     def _change_icon(self, it):
         start = os.path.expanduser("~")
@@ -1503,6 +1882,12 @@ class Dock(QWidget):
             self.drag = None
         self.update()
 
+    def _set_previews(self, on):
+        self.cfg["window_previews"] = on
+        self._save()
+        if not on:
+            self._cancel_preview()
+
     def _set_cfg(self, key, value):
         self.cfg[key] = value
         self._save()
@@ -1599,7 +1984,9 @@ def main():
     try:   # add the new key once, leaving everything else as it was
         with open(dockconfig.CONFIG_PATH, encoding="utf-8-sig") as f:
             raw = json.load(f)
-        if not isinstance(raw, dict) or "icon_style" not in raw:
+        if not isinstance(raw, dict) or "icon_style" not in raw or "window_previews" not in raw or "show_clock" not in raw \
+                or "clock_style" not in raw or "clock_24h" not in raw \
+                or "divider_style" not in raw:
             dockconfig.save(cfg)
     except Exception:
         pass

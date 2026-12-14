@@ -1,16 +1,24 @@
 # Build Dock.exe with PyInstaller (onefile, windowed). Output: dist\Dock.exe
-# Python: set $env:DOCK_PYTHON to pick an interpreter. Otherwise build.ps1 looks for a
-# .venv in the repo folder, then a .venv-build in the folder above the repo, then "python" on PATH.
 $ErrorActionPreference = 'Continue'  # PyInstaller logs to stderr; rely on exit codes
 $root = $PSScriptRoot
-$py = $env:DOCK_PYTHON
-if (-not $py) {
+
+# Interpreter search order: $env:DOCK_PYTHON, .venv in the repo,
+# ..\.venv-build next to the repo, then python on PATH.
+$py = $null
+if ($env:DOCK_PYTHON) {
+    $py = $env:DOCK_PYTHON
+} else {
     foreach ($cand in @((Join-Path $root '.venv\Scripts\python.exe'),
-                        (Join-Path (Split-Path -Parent $root) '.venv-build\Scripts\python.exe'))) {
-        if (Test-Path $cand) { $py = $cand; break }
+                        (Join-Path $root '..\.venv-build\Scripts\python.exe'))) {
+        if (Test-Path -LiteralPath $cand) { $py = (Resolve-Path -LiteralPath $cand).Path; break }
+    }
+    if (-not $py) {
+        $cmd = Get-Command python -ErrorAction SilentlyContinue
+        if ($cmd) { $py = $cmd.Source }
     }
 }
-if (-not $py) { $py = 'python' }
+if (-not $py) { throw 'No Python interpreter found (set $env:DOCK_PYTHON)' }
+Write-Host "Using Python: $py"
 
 & $py (Join-Path $root 'tools\make_icon.py')
 if ($LASTEXITCODE -ne 0) { throw 'make_icon failed' }

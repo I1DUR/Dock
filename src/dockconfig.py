@@ -20,6 +20,11 @@ DEFAULTS = {
     "edge": "bottom",
     "items": None,       # None = seed with defaults on first run
     "icon_style": "detailed",   # themed icon set: "detailed" or "simple"
+    "divider_style": "standard",  # divider look: "standard" or "cosmic"
+    "show_clock": True,         # clock at the far end of the dock
+    "clock_style": "base",      # base, galaxy, neon or orbit
+    "clock_24h": False,         # 24-hour time on the clock
+    "window_previews": True,    # hover an icon to see live thumbnails of its windows
 }
 
 SETTINGS_APP = "shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
@@ -62,6 +67,13 @@ def _clean(cfg):
         out["magnified_size"] = DEFAULTS["magnified_size"]
     if out["icon_style"] not in ("detailed", "simple"):
         out["icon_style"] = "detailed"
+    out["window_previews"] = bool(out["window_previews"])
+    out["show_clock"] = bool(out["show_clock"])
+    if out["divider_style"] not in ("standard", "cosmic"):
+        out["divider_style"] = "standard"
+    if out["clock_style"] not in ("base", "galaxy", "neon", "orbit"):
+        out["clock_style"] = "base"
+    out["clock_24h"] = bool(out["clock_24h"])
     if out["edge"] not in EDGES:
         out["edge"] = "bottom"
     if not isinstance(out["screen"], str):

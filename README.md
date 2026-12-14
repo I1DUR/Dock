@@ -8,6 +8,31 @@ doesn't touch the real taskbar.
 
 Python + PyQt6 (Fusion style), packaged as a single windowed exe with PyInstaller.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/dock-detailed.svg" alt="Dock with Detailed icons"></td>
+  </tr>
+  <tr><td><em>Detailed icon style.</em></td></tr>
+  <tr>
+    <td><img src="docs/screenshots/dock-simple-standard.svg" alt="Dock with Simple icons and Standard dividers"></td>
+  </tr>
+  <tr><td><em>Simple icon style with Standard dividers, the running-app section and the clock.</em></td></tr>
+  <tr>
+    <td><img src="docs/screenshots/dock-cosmic.svg" alt="Dock with Cosmic dividers"></td>
+  </tr>
+  <tr><td><em>Cosmic dividers, with their sparkle.</em></td></tr>
+  <tr>
+    <td><img src="docs/screenshots/menu-divider-style.svg" alt="Divider style submenu"></td>
+  </tr>
+  <tr><td><em>The right-click menu with the Divider style submenu open (Standard or Cosmic).</em></td></tr>
+  <tr>
+    <td><img src="docs/screenshots/clock-styles.svg" alt="Clock styles"></td>
+  </tr>
+  <tr><td><em>Clock styles: Base, Galaxy, Neon and Orbit.</em></td></tr>
+</table>
+
 ## Features
 
 - **No background.** A transparent, frameless, always-on-top window. You only see
@@ -76,6 +101,77 @@ Python + PyQt6 (Fusion style), packaged as a single windowed exe with PyInstalle
 - **Light on resources.** While idle, the only timer is the 2 s window poll.
   Animations run only while you hover, drag, or something animates in or out.
 
+## Window previews
+
+Rest the cursor on an icon (about 0.4 s) and, if the app has open windows, a
+taskbar-style popup appears next to the dock on the side facing the screen
+(below a top dock, above a bottom dock, beside a side dock):
+
+- One card per window: app icon + title on top, a **live thumbnail** below.
+- Hover a card to highlight it; the **X** (or a middle-click) asks that window to
+  close politely (same as the right-click **Close**, never a force-kill).
+- Click a card to restore (if minimized) and focus that window.
+- Moving from the icon into the popup keeps it open; it closes about 0.3 s after
+  you leave both. It updates live as windows open and close.
+- Many windows wrap into rows (up to 6 per row, 4 rows, then "+N more windows").
+- Turn it off or on with right-click, **Window previews** (saved in the config).
+
+The thumbnails are drawn by Windows itself (the documented DWM thumbnail API), so
+Dock never captures or reads your screen. Minimized windows have no live image to
+show, so their card shows the app's icon instead. Nothing runs while the popup is
+hidden.
+
+## Clock
+
+The dock ends with a clock, after the running (unpinned) apps and a second
+divider, so the layout is: pinned apps, divider, running apps, divider, clock.
+The clock is always at the far right end (the bottom end on a vertical dock).
+
+- Hover the clock to see the full date ("Sunday, December 13, 2026"). Clicking it does nothing.
+- Right-click the clock for the normal dock menu.
+- Right-click, **Show clock** turns it (and its divider) off or on.
+- Right-click, **Clock style**:
+  - **Base** (default): digital time as 08:12 PM with a small date line.
+  - **Galaxy**: a tiny analog galaxy; the hour is a small planet on an inner orbit
+    and the minute is a comet on the outer ring.
+  - **Neon**: a glowing seven-segment readout.
+  - **Orbit rings**: two progress arcs (minutes and hours) with the time in the middle.
+- Right-click, **24-hour time** switches every digital style to 20:12 (no AM/PM).
+- The clock updates once a minute and uses no CPU in between. It catches up after
+  sleep or a clock change.
+- The clock and its divider can't be moved or removed, and dropping apps ignores them.
+
+## Clock styles
+
+<p align="center"><img src="docs/clock-styles.svg" alt="Dock clock styles" width="900"></p>
+
+| Style | Description |
+|---|---|
+| <img src="docs/clock-styles/base.svg" alt="Base" width="150"> | **Base** (default): digital time as 10:08 PM with a small date line. |
+| <img src="docs/clock-styles/base-24h.svg" alt="Base 24-hour" width="150"> | **Base, 24-hour**: the same, as 22:08 with no AM/PM. |
+| <img src="docs/clock-styles/galaxy.svg" alt="Galaxy" width="110"> | **Galaxy**: a tiny analog galaxy; the hour is a small planet on an inner orbit and the minute is a comet on the outer ring. |
+| <img src="docs/clock-styles/neon.svg" alt="Neon" width="160"> | **Neon**: a glowing seven-segment readout in electric cyan. |
+| <img src="docs/clock-styles/orbit.svg" alt="Orbit rings" width="110"> | **Orbit rings**: two progress arcs (minutes and hours) with the time in the middle. |
+
+These pictures are rendered offscreen by the real clock code (src/dockclock.py) at 10:08 PM,
+Sun Dec 13. They are not screenshots. Each one is a PNG embedded in an SVG.
+
+The right-click menu opens just past the dock (below a top dock), so it never covers the icons.
+
+## Divider styles
+
+Right-click the dock and open **Divider style** to choose how both dividers look:
+
+- **Standard** (default): the plain thin divider.
+- **Cosmic**: a glowing streak that fades from cyan in the middle to purple at the
+  ends, with a small four-point star sparkle. It brightens a little when you hover it.
+
+Both styles drag the same way to resize the icons.
+
+<p align="center"><img src="docs/divider-styles.svg" alt="Standard and Cosmic divider styles" width="520"></p>
+
+This picture is rendered offscreen by the dock's own drawing code, not a screenshot.
+
 ## Adding and removing apps
 
 - **Drag it onto the dock.** Drag a .exe, .lnk shortcut, .url, folder, file or
@@ -100,12 +196,14 @@ Changes are saved to the config right away.
 - No admin rights, no code injection into Explorer or any other process, and no
   hooks. Dock only calls documented Win32/COM APIs through `ctypes` (see
   `src/dockwin.py`).
+- Window previews use the documented DWM thumbnail API (DwmRegisterThumbnail): Windows draws the
+  thumbnails itself, so Dock doesn't capture, store or read any window contents.
 - It doesn't modify the Windows taskbar or any system settings.
 
 ## Config
 
 Settings live in `%APPDATA%\Dock\config.json`: icon size, magnified size,
-monitor, edge and pinned items. Delete the file to go back to the defaults (File
+monitor, edge, icon style, divider style, window previews on/off, clock on/off, clock style, 24-hour time and pinned items. Delete the file to go back to the defaults (File
 Explorer, Brave if installed, Settings). Items can have optional `launch` (URI or
 path to open instead), `args`, and `match` (`class`/`title`/`exe`
 rules for detecting the app's windows), for example:
@@ -132,10 +230,9 @@ Requirements: Python 3.11 with PyQt6 6.12 and PyInstaller 6.22, plus Pillow
 .\install.ps1 -Launch  # copies to %USERPROFILE%\Apps\Dock, creates Start menu + desktop shortcuts
 ```
 
-`build.ps1` uses `$env:DOCK_PYTHON` if set. Otherwise it looks for `.venv` in the repo
-folder, then `.venv-build` in the folder above the repo, then `python` on PATH. Set
-`$env:DOCK_PYTHON` to use another interpreter. To run from source:
-`python src\dock.py`.
+`build.ps1` picks its Python interpreter in this order: `$env:DOCK_PYTHON` if set,
+then `.venv` in the repo folder, then `..\.venv-build` next to it, then `python`
+on PATH. To run from source: `python src\dock.py`.
 
 ### Binary assets
 
@@ -154,7 +251,9 @@ if they're missing).
 
 ```
 src/dock.py         app + dock window (layout, magnification, menus, drag & drop)
-src/dockwin.py      ctypes helpers: shell icons, .lnk read/write, window/process list
+src/dockpreview.py  window-preview popup (cards + DWM live thumbnails)
+src/dockclock.py    clock styles (Base, Galaxy, Neon, Orbit rings)
+src/dockwin.py      ctypes helpers: shell icons, .lnk read/write, window/process list, DWM thumbnails
 src/dockconfig.py   config load/save, defaults, startup shortcut path
 tools/make_icon.py  builds assets/dock.ico + dock.png from the source artwork
 tools/restore_icons.py  decodes assets/icons/*.png.b64 into the themed PNGs
@@ -171,6 +270,9 @@ build.ps1 / install.ps1
 - Running-app detection works from top-level windows, so apps that only live in
   the tray don't get a dot or a running-section icon. Minimized UWP apps whose
   hosted process can't be resolved are skipped.
+- Window previews: minimized windows show the app icon instead of a live image, and a few
+  apps (some games/protected content) can show a blank thumbnail. Hovering an app with no
+  open windows just shows its name.
 - Drops are accepted over the visible icon strip (plus a small margin). Drag onto
   the icons, not into empty space above them.
 - Dock writes unexpected errors to %APPDATA%\Dock\error.log (local only) and keeps
