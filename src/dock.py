@@ -1,0 +1,1612 @@
+"""Dock - a macOS-style floating dock for Windows 11.
+
+A transparent, frameless, always-on-top window that shows only app icons:
+pinned apps, a thin divider, then apps that are running but not pinned.
+No admin, no code injection, no network: just PyQt6 + public Win32 APIs.
+"""
+import json
+import math
+import os
+import sys
+import time
+from urllib.parse import urlparse
+
+from PyQt6.QtCore import Qt, QTimer, QRectF, QPointF, QRect
+from PyQt6.QtGui import (QActionGroup, QColor, QCursor, QFont, QFontMetrics, QGuiApplication,
+                         QIcon, QImage, QPainter, QPainterPath, QPalette, QPen, QRegion)
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox, QStyle, QWidget
+
+import dockconfig
+import dockwin
+
+APP_NAME = "Dock"
+EDGE_PAD = 14          # room between the screen edge and the icons (running dots live here)
+POLL_MS = 2000         # running-app / fullscreen poll; the only timer active while idle
+FRAME_MS = 16
+LEVELS = (256, 192, 128, 96, 72, 48, 32)
+SHADOW_PAD = 0.14      # shadow image padding as a fraction of the icon size
+DRAG_OUT = 80          # pull a pinned icon this far past the icons (px) to remove it
+POOF_SECONDS = 0.45
+DROP_SLACK = 18        # extra px above the idle icon strip that still accepts drops
+
+# Themed icons bundled with Dock, applied by exe name unless the item has its own "icon".
+DEFAULT_ICONS = {"explorer.exe": "explorer-blackhole.png",
+                 "msrdc.exe": "remote-desktop-space.png",      # "Remote Desktop" (Windows App sessions)
+                 "mstsc.exe": "remote-desktop-space.png",      # Remote Desktop Connection
+                 "notepad.exe": "notes-space.png",             # Notepad ("Notes")
+                 "brave.exe": "brave-space.png",
+                 "systemsettings.exe": "settings-space.png"}   # Windows Settings (pinned as a shell item)
+SIMPLE_ICONS = {"explorer.exe": "simple-folder.png",
+                "msrdc.exe": "simple-rdp.png",
+                "mstsc.exe": "simple-rdp.png",
+                "notepad.exe": "simple-notes.png",
+                "brave.exe": "simple-brave.png",
+                "systemsettings.exe": "simple-settings.png"}
+# Store/shell ids that identify a themed app when the item has no exe path.
+AUMID_EXES = (("microsoft.windowsnotepad", "notepad.exe"),
+              ("windows.immersivecontrolpanel", "systemsettings.exe"),
+              ("microsoftcorporationii.windows365", "windows365.exe"),
+              ("microsoft.windows.remotedesktop", "mstsc.exe"))
+
+ICON_STYLE = "detailed"        # current themed icon style (from config "icon_style")
+
+
+def set_icon_style(style):
+    global ICON_STYLE
+    ICON_STYLE = style if style in ("detailed", "simple") else "detailed"
+ICON_USER_DIR = os.path.join(dockconfig.CONFIG_DIR, "icons")
+DIV_HIT = 6            # extra px on each side of the divider that still grabs it
+MIN_ICON, MAX_ICON = 32, 96
+WS_EX_APPWINDOW, WS_EX_NOACTIVATE = 0x40000, 0x08000000
+
+SKIP_EXES = {"msedgewebview2.exe", "crashpad_handler.exe", "widgets.exe", "widgetservice.exe", "webviewhost.exe",
+             "backgroundtaskhost.exe", "runtimebroker.exe", "applicationframehost.exe", "textinputhost.exe", "shellexperiencehost.exe", "searchhost.exe",
+             "startmenuexperiencehost.exe", "lockapp.exe", "searchapp.exe", "widgets.exe",
+             "systemsettingsbroker.exe", "dwm.exe", "ctfmon.exe"}
+SKIP_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow",
+                "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow"}
+
+
+def _debug(msg):
+    if os.environ.get("DOCK_DEBUG"):
+        print(msg, file=sys.stderr, flush=True)
+
+
+def resource(rel):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    path = os.path.join(base, rel)
+    if not os.path.exists(path):  # running from src/ during development
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", rel)
+    return path
+
+
+def load_image_file(path):
+    """Load a png/jpg/ico/bmp as ARGB32 premultiplied (largest size for .ico), or None."""
+    if path.lower().endswith(".ico"):
+        img = QIcon(path).pixmap(256, 256).toImage()
+    else:
+        img = QImage(path)
+    if img.isNull():
+        return None
+    return img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+
+
+def is_url(path):
+    return path.lower().startswith(("http://", "https://"))
+
+
+def is_shell_path(path):
+    return path.lower().startswith("shell:") or path.startswith("::")
+
+
+# ----------------------------------------------------------------------------
+# Icons
+# ----------------------------------------------------------------------------
+_ALPHA_THRESHOLD = bytes(0 if i < 24 else 1 for i in range(256))
+
+
+def _qimage_from_bits(res, trim):
+    w, h, data = res
+    if not data[3::4].strip(b"\x00"):
+        img = QImage(data, w, h, w * 4, QImage.Format.Format_RGB32).copy()
+        return img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+    img = QImage(data, w, h, w * 4, QImage.Format.Format_ARGB32_Premultiplied).copy()
+    if trim:
+        # Apps without a 256px icon come back as a small icon centred on a big
+        # transparent canvas; crop to the content so it fills the tile.
+        top = bottom = left = right = None
+        stride = w * 4
+        for y in range(h):
+            row = data[y * stride + 3:(y + 1) * stride:4].translate(_ALPHA_THRESHOLD)
+            if not row.strip(b"\x00"):
+                continue
+            l = len(row) - len(row.lstrip(b"\x00"))
+            r = len(row.rstrip(b"\x00"))
+            top = y if top is None else top
+            bottom = y
+            left = l if left is None else min(left, l)
+            right = r if right is None else max(right, r)
+        if top is not None:
+            bw, bh = right - left, bottom - top + 1
+            if max(bw, bh) < 0.62 * w:
+                side = int(max(bw, bh) * 1.08) + 2
+                cx, cy = left + bw / 2, top + bh / 2
+                img = img.copy(int(cx - side / 2), int(cy - side / 2), side, side)
+    return img
+
+
+def _fallback_icon(kind):
+    style = QApplication.style()
+    sp = QStyle.StandardPixmap.SP_DirIcon if kind == "dir" else QStyle.StandardPixmap.SP_FileIcon
+    return style.standardIcon(sp).pixmap(256, 256).toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+
+
+def _make_shadow(img):
+    size = 128
+    pad = int(size * SHADOW_PAD)
+    canvas = QImage(size + 2 * pad, size + 2 * pad, QImage.Format.Format_ARGB32_Premultiplied)
+    canvas.fill(0)
+    p = QPainter(canvas)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    p.drawImage(QRectF(pad, pad + size * 0.04, size, size), img)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    p.fillRect(canvas.rect(), QColor(0, 0, 0, 120))
+    p.end()
+    small = canvas.scaled(canvas.width() // 9, canvas.height() // 9, Qt.AspectRatioMode.IgnoreAspectRatio,
+                          Qt.TransformationMode.SmoothTransformation)
+    return small.scaled(canvas.width(), canvas.height(), Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation)
+
+
+class Slot:
+    """A non-icon entry in the row: an insertion gap or the divider."""
+
+    def __init__(self, kind, index=0, p=0.0, target=1.0):
+        self.kind = kind
+        self.index = index
+        self.p = p
+        self.target = target
+
+
+class DockItem:
+    def __init__(self, data, kind="pin", hint_exe=None):
+        self.data = dict(data)
+        self.hint_exe = (hint_exe or "").lower()
+        self.title = ""
+        self.default_icon = False
+        self.kind = kind            # "pin" (in config) or "run" (running, not pinned)
+        self.key = None             # running items: normcased exe path
+        self.path = data["path"]
+        self.launch = data.get("launch")
+        self.args = data.get("args", "")
+        self.match = dict(data.get("match") or {})
+        self.exe = None
+        self.running = False
+        self.hwnds = []
+        self.proc_exes = set()
+        self.bounce_start = None
+        self.p = 1.0
+        self.target = 1.0
+        self.levels = []
+        self.shadow = None
+        self._prepare()
+
+    def _prepare(self):
+        path = self.path
+        url = is_url(path)
+        is_shell = is_shell_path(path)
+        ext = "" if url else os.path.splitext(path)[1].lower()
+        self.is_dir = (not is_shell) and (not url) and os.path.isdir(path)
+        if url:
+            self.missing = False
+        else:
+            self.missing = not (dockwin.shell_item_exists(path) if is_shell else os.path.exists(path))
+        target = None
+        if ext == ".lnk" and not self.missing:
+            res = dockwin.resolve_shortcut(path)
+            if res and res[0]:
+                target = res[0]
+        elif ext == ".exe":
+            target = path
+        if target and target.lower().endswith(".exe"):
+            self.exe = os.path.normcase(target)
+            if os.path.basename(self.exe) == "explorer.exe" and not self.match:
+                self.match = {"class": "CabinetWClass"}
+
+        name = self.data.get("name")
+        if not name:
+            if url:
+                name = urlparse(path).hostname or path
+            elif is_shell:
+                name = dockwin.shell_display_name(path)
+            elif ext in (".lnk", ".url"):
+                name = os.path.splitext(os.path.basename(path))[0]
+            elif ext == ".exe":
+                name = dockwin.file_description(path) or os.path.splitext(os.path.basename(path))[0]
+            else:
+                name = os.path.basename(path.rstrip("\\/")) or path
+            self.data["name"] = name or os.path.basename(path) or path
+        self.name = self.data["name"]
+
+        img = self._themed_icon()
+        if img is not None:
+            pass
+        elif url:
+            browser = dockwin.default_browser_exe()
+            res = dockwin.shell_image(browser, 256, icon_only=True) if browser else None
+            if res:
+                img = _qimage_from_bits(res, trim=True)
+        elif not self.missing:
+            icon_like = is_shell or ext in (".exe", ".lnk", ".ico", ".url") or self.is_dir
+            res = dockwin.shell_image(path, 256, icon_only=icon_like)
+            if res:
+                img = _qimage_from_bits(res, trim=ext in (".exe", ".lnk") or is_shell)
+        if img is None or img.isNull():
+            img = _fallback_icon("dir" if self.is_dir else "file")
+        base = img if img.width() == 256 else img.scaled(256, 256, Qt.AspectRatioMode.KeepAspectRatio,
+                                                           Qt.TransformationMode.SmoothTransformation)
+        self.levels = [(256, base)] + [
+            (s, base.scaled(s, s, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            for s in LEVELS[1:]]
+        self.shadow = _make_shadow(base)
+
+    def _theme_key(self):
+        """The exe name used to pick a themed icon, however this item is stored.
+
+        Pinned items can be an .exe, a .lnk, or a Store/shell id such as
+        shell:AppsFolder\\Microsoft.WindowsNotepad_...!App (what "Keep in Dock" saves for
+        Store apps); running items also carry hint_exe / match.exe.
+        """
+        cands = []
+        if self.exe:
+            cands.append(os.path.basename(self.exe))
+        cands.append(self.hint_exe)
+        m = self.match.get("exe") if isinstance(self.match, dict) else None
+        if isinstance(m, str):
+            cands.append(os.path.basename(m.replace("/", "\\")).lower())
+        low = self.path.lower()
+        if not is_url(self.path):
+            cands.append(os.path.basename(low.replace("/", "\\")))
+        for c in cands:
+            if c and c in DEFAULT_ICONS:
+                return c
+        # Store app ids / shell paths without an exe
+        for frag, exe in AUMID_EXES:
+            if frag in low:
+                return exe
+        return cands[0] if cands else ""
+
+    def _themed_icon(self):
+        """Custom icon from the config, else a bundled themed default for this exe, else None."""
+        ic = self.data.get("icon")
+        key = self._theme_key()
+        default = DEFAULT_ICONS.get(key)
+        self.default_icon = bool(default)
+        if ic == "system":
+            return None
+        if ic:
+            p = ic if os.path.isabs(ic) else os.path.join(ICON_USER_DIR, ic)
+            if os.path.exists(p):
+                img = load_image_file(p)
+                if img is not None:
+                    return img
+        if default and ICON_STYLE == "simple" and key in SIMPLE_ICONS:
+            img = load_image_file(resource(os.path.join("assets", "icons", SIMPLE_ICONS[key])))
+            if img is not None:
+                return img
+        if default:
+            return load_image_file(resource(os.path.join("assets", "icons", default)))
+        return None
+
+    def image_for(self, px):
+        best = self.levels[0][1]
+        for s, img in self.levels:
+            if s >= px:
+                best = img
+        return best
+
+
+# ----------------------------------------------------------------------------
+# The dock window
+# ----------------------------------------------------------------------------
+class Dock(QWidget):
+    def __init__(self, cfg):
+        flags = (Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool |
+                 Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.NoDropShadowWindowHint |
+                 # WS_EX_NOACTIVATE: clicking the dock never steals focus from your app
+                 Qt.WindowType.WindowDoesNotAcceptFocus)
+        super().__init__(None, flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
+        self.setAcceptDrops(True)
+        self.setWindowTitle(APP_NAME)
+        self.cfg = cfg
+        self.items = [DockItem(d) for d in cfg["items"]]   # pinned
+        self.running = []                                   # running, not pinned
+        self.run_cache = {}                                 # exe -> DockItem (icons are cached)
+        self.gaps = []                                      # insertion gaps (Slot)
+        self.divider = Slot("div", p=1.0, target=1.0)   # like the macOS Trash divider: always there
+        self.poofs = []
+        self.hover = 0.0
+        self.hover_target = 0.0
+        self.mouse_u = None
+        self.press = None
+        self.drag = None          # internal icon drag: {"item", "src", "u", "v", "out"}
+        self.drag_gap = None
+        self.ext_drag = None      # external (Explorer) drag: list of paths
+        self.moving = False
+        self.div_hot = False
+        self.hidden_for_fullscreen = False
+        self.geom_pending = False
+        self.label_font = QFont("Segoe UI", 10)
+        self.L = self.T = 100
+
+        self.anim = QTimer(self)
+        self.anim.setInterval(FRAME_MS)
+        self.anim.timeout.connect(self._tick)
+        self.poll = QTimer(self)
+        self.poll.setInterval(POLL_MS)
+        self.poll.timeout.connect(self._poll)
+        self.poll.start()
+
+        app = QGuiApplication.instance()
+        app.screenAdded.connect(self._screens_changed)
+        app.screenRemoved.connect(self._screens_changed)
+        for s in QGuiApplication.screens():
+            self._watch_screen(s)
+        self._apply_geometry()
+        QTimer.singleShot(300, self._poll)
+
+    # ---- sizes & geometry -------------------------------------------------
+    @property
+    def edge(self):
+        return self.cfg["edge"]
+
+    @property
+    def vertical(self):
+        return self.edge in ("left", "right")
+
+    @property
+    def B(self):
+        return self.cfg["icon_size"]
+
+    @property
+    def M(self):
+        return max(self.B, self.cfg["magnified_size"])
+
+    @property
+    def gap(self):
+        return max(6, round(self.B * 0.14))
+
+    @property
+    def div_w(self):
+        return max(8, round(self.B * 0.2))
+
+    def _radius(self):
+        return 2.6 * (self.B + self.gap)
+
+    def _falloff(self, d):
+        r = self._radius()
+        if d >= r:
+            return 0.0
+        return (math.cos(math.pi * d / r) + 1.0) / 2.0
+
+    def _max_growth(self, n):
+        if self.M <= self.B:
+            return 0.0
+        slot = self.B + self.gap
+        centers = [self.B / 2 + i * slot for i in range(n)]
+        best = 0.0
+        for k in range(n * 4 + 1):
+            x = k * slot / 4
+            best = max(best, sum((self.M - self.B) * self._falloff(abs(x - c)) for c in centers))
+        return best
+
+    def _label_room(self):
+        if not self.vertical:
+            return max(44, int(self.B * 0.55))
+        fm = QFontMetrics(self.label_font)
+        names = [self._label_text(i) for i in self.items + self.running]
+        widest = max([fm.horizontalAdvance(n) for n in names] + [80])
+        return min(300, widest + 44)
+
+    @staticmethod
+    def _label_text(e):
+        t = e.name
+        if e.kind == "run" and e.title and e.title.lower() != e.name.lower():
+            t += " \u2014 " + (e.title if len(e.title) <= 40 else e.title[:39] + "\u2026")
+        return t
+
+    def _bounce_height(self):
+        return min(self.B * 0.5, self._label_room() + 4)
+
+    def _screen(self):
+        name = self.cfg.get("screen")
+        for s in QGuiApplication.screens():
+            if s.name() == name:
+                return s
+        return QGuiApplication.primaryScreen()
+
+    def _request_geometry(self):
+        if self.drag or self.ext_drag is not None or self.press or self.moving:
+            self.geom_pending = True
+        else:
+            self._apply_geometry()
+
+    def _apply_geometry(self):
+        self.geom_pending = False
+        scr = self._screen()
+        avail = scr.availableGeometry()
+        length = avail.height() if self.vertical else avail.width()
+        nrun = sum(1 for r in self.running if r.target > 0)
+        n = len(self.items) + nrun + 1          # +1 spare slot for an insertion gap
+        content = n * (self.B + self.gap) + self.div_w + self.gap
+        L = int(content + 2 * self._max_growth(n) + 2 * 40)
+        L = min(L, length)
+        T = int(EDGE_PAD + self.M + 12 + self._label_room())
+        self.L, self.T = L, T
+        e = self.edge
+        if e == "bottom":
+            g = QRect(avail.x() + (avail.width() - L) // 2, avail.y() + avail.height() - T, L, T)
+        elif e == "top":
+            g = QRect(avail.x() + (avail.width() - L) // 2, avail.y(), L, T)
+        elif e == "left":
+            g = QRect(avail.x(), avail.y() + (avail.height() - L) // 2, T, L)
+        else:
+            g = QRect(avail.x() + avail.width() - T, avail.y() + (avail.height() - L) // 2, T, L)
+        if self.windowHandle() is not None and self.windowHandle().screen() is not scr:
+            self.windowHandle().setScreen(scr)
+        self.setGeometry(g)
+        self._update_mask()
+        self.update()
+
+    def _watch_screen(self, s):
+        s.availableGeometryChanged.connect(self._screens_changed)
+        s.geometryChanged.connect(self._screens_changed)
+
+    def _screens_changed(self, *args):
+        for s in QGuiApplication.screens():
+            try:
+                s.availableGeometryChanged.disconnect(self._screens_changed)
+                s.geometryChanged.disconnect(self._screens_changed)
+            except TypeError:
+                pass
+            self._watch_screen(s)
+        QTimer.singleShot(400, self._apply_geometry)
+
+    # ---- coordinates: u = along the dock, v = away from the screen edge ----
+    def _uv(self, pos):
+        x, y = pos.x(), pos.y()
+        e = self.edge
+        if e == "bottom":
+            return x, self.height() - y
+        if e == "top":
+            return x, y
+        if e == "left":
+            return y, x
+        return y, self.width() - x
+
+    def _rect(self, u, v, along, across):
+        e = self.edge
+        if e == "bottom":
+            return QRectF(u, self.height() - v - across, along, across)
+        if e == "top":
+            return QRectF(u, v, along, across)
+        if e == "left":
+            return QRectF(v, u, across, along)
+        return QRectF(self.width() - v - across, u, across, along)
+
+    # ---- the row: pinned (+ gaps), divider, running -----------------------------
+    def _entries(self):
+        out = []
+        n = len(self.items)
+        for k in range(n + 1):
+            out.extend(g for g in self.gaps if min(g.index, n) == k)
+            if k < n:
+                out.append(self.items[k])
+        out.append(self.divider)
+        out.extend(self.running)
+        return out
+
+    def _w(self, e):
+        return (self.div_w if e.kind == "div" else self.B) * e.p
+
+    def _base(self, entries):
+        starts, u = [], 0.0
+        for e in entries:
+            starts.append(u)
+            u += self._w(e) + self.gap * e.p
+        total = u - (self.gap * entries[-1].p if entries else 0.0)
+        off = (self.L - total) / 2
+        return [off + s for s in starts], total, off
+
+    def _layout(self):
+        """(entries, [(u_start, size)]) for the current hover/animation state."""
+        entries = self._entries()
+        if not entries:
+            return [], []
+        bstarts, btotal, boff = self._base(entries)
+        h = 0.0 if (self.moving or self._resizing()) else self.hover
+        magnify = h > 0 and self.mouse_u is not None and self.M > self.B
+        sizes = []
+        for e, bs in zip(entries, bstarts):
+            bw = self._w(e)
+            if magnify and e.kind != "div":
+                f = self._falloff(abs(self.mouse_u - (bs + bw / 2)))
+                sizes.append((self.B + (self.M - self.B) * f * h) * e.p)
+            else:
+                sizes.append(bw)
+        starts, u = [], 0.0
+        for e, s in zip(entries, sizes):
+            starts.append(u)
+            u += s + self.gap * e.p
+        total = u - self.gap * entries[-1].p
+        if magnify:
+            # keep the point under the cursor fixed while neighbours grow around it
+            x = min(max(self.mouse_u, boff), boff + btotal)
+            new = starts[-1] + sizes[-1]
+            for i, e in enumerate(entries):
+                seg_b = self._w(e) + self.gap * e.p
+                if x <= bstarts[i] + seg_b:
+                    seg_n = sizes[i] + self.gap * e.p
+                    frac = (x - bstarts[i]) / seg_b if seg_b > 0 else 0.0
+                    new = starts[i] + frac * seg_n
+                    break
+            offset = x - new
+        else:
+            offset = (self.L - total) / 2
+        offset = min(max(offset, 2.0), max(2.0, self.L - total - 2.0))
+        return entries, [(offset + st, sz) for st, sz in zip(starts, sizes)]
+
+    def _resizing(self):
+        return bool(self.press and self.press.get("resize"))
+
+    def _on_divider(self, u, v):
+        entries, lay = self._layout()
+        for e, (st, sz) in zip(entries, lay):
+            if e.kind == "div":
+                return st - DIV_HIT <= u <= st + sz + DIV_HIT and v <= EDGE_PAD + self.B + 6
+        return False
+
+    def _entry_at(self, u, v):
+        entries, lay = self._layout()
+        half = self.gap / 2
+        for e, (st, sz) in zip(entries, lay):
+            if e.kind in ("pin", "run") and st - half <= u <= st + sz + half and v <= EDGE_PAD + sz + 6:
+                return e
+        return None
+
+    def _insert_index(self, u):
+        entries = self._entries()
+        if not entries:
+            return 0
+        bstarts, _, _ = self._base(entries)
+        k = 0
+        for e, bs in zip(entries, bstarts):
+            if e.kind == "pin" and bs + self._w(e) / 2 < u:
+                k += 1
+        return k
+
+    def _pinned_zone_end(self):
+        entries = self._entries()
+        if not entries:
+            return 1e9
+        bstarts, _, _ = self._base(entries)
+        for e, bs in zip(entries, bstarts):
+            if e.kind in ("div", "run"):
+                return bs + (self._w(e) / 2 if e.kind == "div" else 0)
+        return 1e9
+
+    def _extent(self):
+        entries, lay = self._layout()
+        if not lay:
+            s = (self.L - self.B) / 2
+            return s, s + self.B
+        return lay[0][0], lay[-1][0] + lay[-1][1]
+
+    def _in_band(self, u, v):
+        lo, hi = self._extent()
+        grow = (self.M - self.B) * max(self.hover, self.hover_target)
+        return lo - self.gap <= u <= hi + self.gap and v <= EDGE_PAD + self.B + grow + 8
+
+    # ---- gaps -----------------------------------------------------------------
+    def _open_gap(self, index):
+        if self.drag_gap is not None and self.drag_gap.index == index and self.drag_gap.target > 0:
+            return
+        self._close_gap()
+        self.drag_gap = Slot("gap", index=index, p=0.0, target=1.0)
+        self.gaps.append(self.drag_gap)
+        self._ensure_anim()
+
+    def _close_gap(self):
+        if self.drag_gap is not None:
+            self.drag_gap.target = 0.0
+            self.drag_gap = None
+            self._ensure_anim()
+
+    def _take_gap(self):
+        """Remove the open gap and return (index, presence) so an item can take its place."""
+        g = self.drag_gap
+        self.drag_gap = None
+        if g is None:
+            return None, 0.0
+        if g in self.gaps:
+            self.gaps.remove(g)
+        return min(g.index, len(self.items)), g.p
+
+    # ---- click-through mask ----------------------------------------------------
+    def _animating(self):
+        if self.hover != self.hover_target or self.poofs:
+            return True
+        for e in self.items + self.running + self.gaps + [self.divider]:
+            if e.p != e.target:
+                return True
+        return any(i.bounce_start for i in self.items)
+
+    def _busy(self):
+        return (self.hover > 0 or self.hover_target > 0 or self.moving or self.drag is not None
+                or self.ext_drag is not None or self.press is not None or self._animating())
+
+    def _update_mask(self):
+        if self._busy():
+            self.clearMask()
+            return
+        lo, hi = self._extent()
+        r = self._rect(lo - 8, 0, hi - lo + 16, EDGE_PAD + self.B + DROP_SLACK).toAlignedRect()
+        self.setMask(QRegion(r))
+
+    # ---- animation -------------------------------------------------------------
+    def _set_hover(self, target):
+        if target == self.hover_target:
+            return
+        self.hover_target = target
+        if target > 0:
+            self.clearMask()
+        self._ensure_anim()
+
+    def _ensure_anim(self):
+        self.clearMask()
+        if not self.anim.isActive():
+            self.anim.start()
+
+    def _bounce_offset(self, item, now):
+        if not item.bounce_start:
+            return 0.0
+        dur = 1.1
+        t = now - item.bounce_start
+        if t >= dur:
+            item.bounce_start = None
+            return 0.0
+        return self._bounce_height() * abs(math.sin(2 * math.pi * t / dur)) * (1 - 0.45 * t / dur)
+
+    @staticmethod
+    def _approach(e, rate=0.25):
+        d = e.target - e.p
+        if abs(d) < 0.02:
+            e.p = e.target
+        else:
+            e.p += d * rate
+
+    def _tick(self):
+        diff = self.hover_target - self.hover
+        self.hover = self.hover_target if abs(diff) < 0.01 else self.hover + diff * 0.28
+        for e in self.items + self.running + self.gaps + [self.divider]:
+            self._approach(e)
+        self.gaps = [g for g in self.gaps if g.p > 0 or g.target > 0]
+        gone = [r for r in self.running if r.p <= 0 and r.target <= 0]
+        if gone:
+            self.running = [r for r in self.running if r not in gone]
+        now = time.monotonic()
+        self.poofs = [pf for pf in self.poofs if now - pf[0] < POOF_SECONDS]
+        for it in self.items:
+            self._bounce_offset(it, now)
+        if not self._animating():
+            self.anim.stop()
+            self._update_mask()
+        self.update()
+
+    # ---- painting --------------------------------------------------------------
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform |
+                         QPainter.RenderHint.TextAntialiasing)
+        # Layered windows let input fall through fully transparent pixels. Give the whole
+        # (masked) window an invisible 1/255 alpha so hovering, clicks and Explorer drops
+        # land on the dock everywhere the mask allows, including the gaps between icons.
+        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        dpr = self.devicePixelRatioF()
+        now = time.monotonic()
+        entries, lay = self._layout()
+        if not any(e.kind in ("pin", "run") for e in entries) and self.drag is None:
+            self._paint_placeholder(p)
+        hovered = None
+        for e, (u, s) in zip(entries, lay):
+            if e.kind == "div":
+                self._paint_divider(p, u + s / 2, e.p, self.div_hot or self._resizing())
+                continue
+            if e.kind == "gap" or s <= 0.5:
+                continue
+            ghost = self.drag is not None and self.drag["item"] is e
+            p.setOpacity(min(1.0, e.p) * (0.35 if ghost else 1.0))
+            self._paint_icon(p, e, u, s, EDGE_PAD + self._bounce_offset(e, now), dpr)
+            if e.running or e.kind == "run":
+                self._paint_dot(p, u + s / 2)
+            p.setOpacity(1.0)
+            if self.mouse_u is not None and u - self.gap / 2 <= self.mouse_u <= u + s + self.gap / 2:
+                hovered = (e, u, s)
+        for t0, pt in self.poofs:
+            self._paint_poof(p, pt, (now - t0) / POOF_SECONDS)
+        if self.drag is not None:
+            self._paint_dragged(p, dpr)
+        elif (hovered is not None and self.hover > 0.5 and self.hover_target > 0 and not self.moving
+              and self.ext_drag is None):
+            e, u, s = hovered
+            self._paint_label(p, self._label_text(e), u + s / 2, EDGE_PAD + s + 10 + self._bounce_offset(e, now))
+
+    def _paint_icon(self, p, it, u, s, v, dpr):
+        r = self._rect(u, v, s, s)
+        pad = s * SHADOW_PAD
+        p.drawImage(r.adjusted(-pad, -pad, pad, pad), it.shadow)
+        if it.missing:
+            p.setOpacity(p.opacity() * 0.45)
+        p.drawImage(r, it.image_for(s * dpr))
+
+    def _drag_center(self, d=None):
+        d = d or self.drag
+        B = self.B
+        u = min(max(d["u"], B / 2 + 2), self.L - B / 2 - 2)
+        v = min(max(d["v"], EDGE_PAD + B / 2), self.T - B / 2 - 2)
+        return u, v
+
+    def _paint_dragged(self, p, dpr):
+        d = self.drag
+        u, v = self._drag_center()
+        B = self.B
+        p.setOpacity(0.55 if d["out"] else 0.92)
+        self._paint_icon(p, d["item"], u - B / 2, B, v - B / 2, dpr)
+        p.setOpacity(1.0)
+        if d["out"]:
+            self._paint_label(p, "Remove", u, max(2.0, v - B / 2 - QFontMetrics(self.label_font).height() - 16))
+
+    def _paint_dot(self, p, u):
+        d = 5.0
+        r = self._rect(u - d / 2, EDGE_PAD / 2 - d / 2, d, d)
+        p.setPen(QPen(QColor(0, 0, 0, 110), 1.0))
+        p.setBrush(QColor(245, 245, 245, 235))
+        p.drawEllipse(r)
+
+    def _paint_divider(self, p, u, presence, hot=False):
+        top = EDGE_PAD + self.B * 0.08
+        length = self.B * 0.84
+        w = 4.0 if hot else 3.0
+        p.setOpacity(min(1.0, presence))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 90 if hot else 70))
+        p.drawRoundedRect(self._rect(u - w / 2, top, w, length), w / 2, w / 2)
+        p.setBrush(QColor(255, 255, 255, 210 if hot else 120))
+        p.drawRoundedRect(self._rect(u - (w - 2) / 2, top + 1, w - 2, length - 2), (w - 2) / 2, (w - 2) / 2)
+        p.setOpacity(1.0)
+
+    def _paint_poof(self, p, pt, t):
+        t = min(max(t, 0.0), 1.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        for k in range(7):
+            a = k * 2 * math.pi / 7 + 0.4
+            dist = 6 + 26 * t
+            r = 9 * (1 - 0.6 * t)
+            p.setBrush(QColor(235, 235, 240, int(210 * (1 - t))))
+            p.drawEllipse(QPointF(pt.x() + math.cos(a) * dist, pt.y() + math.sin(a) * dist), r, r)
+        p.setBrush(QColor(255, 255, 255, int(160 * (1 - t))))
+        p.drawEllipse(pt, 12 * (1 - t) + 2, 12 * (1 - t) + 2)
+
+    def _paint_label(self, p, text, center_u, v):
+        fm = QFontMetrics(self.label_font)
+        tw, th = fm.horizontalAdvance(text) + 22, fm.height() + 10
+        along, across = (th, tw) if self.vertical else (tw, th)
+        u0 = min(max(center_u - along / 2, 4), self.L - along - 4)
+        r = self._rect(u0, v, along, across)
+        path = QPainterPath()
+        path.addRoundedRect(r, 7, 7)
+        p.setPen(QPen(QColor(255, 255, 255, 45), 1.0))
+        p.setBrush(QColor(34, 34, 38, 232))
+        p.drawPath(path)
+        p.setFont(self.label_font)
+        p.setPen(QColor(245, 245, 245))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_placeholder(self, p):
+        r = self._rect((self.L - self.B) / 2, EDGE_PAD, self.B, self.B).adjusted(2, 2, -2, -2)
+        p.setPen(QPen(QColor(255, 255, 255, 150), 2, Qt.PenStyle.DashLine))
+        p.setBrush(QColor(0, 0, 0, 70))
+        p.drawRoundedRect(r, self.B * 0.22, self.B * 0.22)
+        p.setPen(QColor(255, 255, 255, 200))
+        p.setFont(QFont("Segoe UI", max(10, int(self.B * 0.3))))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, "+")
+
+    # ---- mouse --------------------------------------------------------------------
+    def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        u, v = self._uv(e.position())
+        mods = e.modifiers()
+        entry = self._entry_at(u, v)
+        if (not mods & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier)
+                and self._on_divider(u, v)):
+            self.press = {"resize": True, "entry": None, "move": False, "gp": e.globalPosition(),
+                          "B0": self.B, "M0": self.M}
+            self.setCursor(Qt.CursorShape.SizeHorCursor if self.vertical else Qt.CursorShape.SizeVerCursor)
+            self.clearMask()
+            return
+        move = bool(mods & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier)) or entry is None
+        self.press = {"entry": None if move else entry, "u": u, "v": v, "move": move, "gp": e.globalPosition()}
+        self.clearMask()
+
+    def _start_drag(self, item):
+        if item.kind == "pin":
+            i = self.items.index(item)
+            del self.items[i]
+            self.drag_gap = Slot("gap", index=i, p=1.0, target=1.0)   # keep its slot open
+            self.gaps.append(self.drag_gap)
+        self.drag = {"item": item, "src": item.kind, "u": 0.0, "v": 0.0, "out": False}
+        self._ensure_anim()
+
+    def _update_drag(self, u, v):
+        d = self.drag
+        d["u"], d["v"] = u, v
+        if d["src"] == "pin":
+            d["out"] = (v - EDGE_PAD - self.B) > DRAG_OUT
+            if d["out"]:
+                self._close_gap()
+            else:
+                self._open_gap(self._insert_index(u))
+        else:  # running item: a gap opens only over the pinned section
+            if u < self._pinned_zone_end() and (v - EDGE_PAD - self.B) <= DRAG_OUT:
+                self._open_gap(self._insert_index(u))
+            else:
+                self._close_gap()
+        self.update()
+
+    def _finish_drag(self):
+        d, self.drag = self.drag, None
+        item = d["item"]
+        if d["src"] == "pin":
+            if d["out"]:
+                self._close_gap()
+                u, v = self._drag_center(d)
+                self.poofs.append((time.monotonic(), self._rect(u, v, 0, 0).center()))
+                self._save()
+            else:
+                index, presence = self._take_gap()
+                index = len(self.items) if index is None else index
+                item.p, item.target = presence or 1.0, 1.0
+                self.items.insert(index, item)
+                self._save()
+        else:
+            if self.drag_gap is not None:
+                index, presence = self._take_gap()
+                self._pin_running(item, index, presence)
+            else:
+                self._close_gap()
+        self._ensure_anim()
+        self._request_geometry()
+
+    def _resize_drag(self, gp):
+        pr = self.press
+        d = {"bottom": pr["gp"].y() - gp.y(), "top": gp.y() - pr["gp"].y(),
+             "left": gp.x() - pr["gp"].x(), "right": pr["gp"].x() - gp.x()}[self.edge]
+        B = int(max(MIN_ICON, min(MAX_ICON, round(pr["B0"] + d))))
+        if B == self.B:
+            return
+        if pr["M0"] <= pr["B0"]:
+            M = B                                    # magnification was off: keep it off
+        else:
+            M = int(min(256, max(B + 16, round(B * pr["M0"] / pr["B0"]))))
+        self.cfg["icon_size"], self.cfg["magnified_size"] = B, M
+        self._apply_geometry()
+
+    def mouseMoveEvent(self, e):
+        u, v = self._uv(e.position())
+        if self._resizing():
+            self._resize_drag(e.globalPosition())
+            return
+        if self.press is not None:
+            gp = e.globalPosition()
+            dist = abs(gp.x() - self.press["gp"].x()) + abs(gp.y() - self.press["gp"].y())
+            if self.press["move"]:
+                if self.moving or dist > 8:
+                    self.moving = True
+                    self._move_to(gp.toPoint())
+                return
+            if self.drag is None and dist > 6 and self.press["entry"] is not None:
+                self._start_drag(self.press["entry"])
+            if self.drag is not None:
+                self._update_drag(u, v)
+                return
+        self.mouse_u = u
+        hot = self._on_divider(u, v)
+        if hot != self.div_hot:
+            self.div_hot = hot
+            if hot:
+                self.setCursor(Qt.CursorShape.SizeHorCursor if self.vertical else Qt.CursorShape.SizeVerCursor)
+            else:
+                self.unsetCursor()
+        self._set_hover(1.0 if self._in_band(u, v) else 0.0)
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        press, self.press = self.press, None
+        if press and press.get("resize"):
+            self.div_hot = False
+            self.unsetCursor()
+            self._save()
+            self._apply_geometry()
+            self._recheck_hover()
+            return
+        if self.moving:
+            self.moving = False
+            self._save()
+            self._apply_geometry()
+        elif self.drag is not None:
+            self._finish_drag()
+        elif press and press["entry"] is not None:
+            u, v = self._uv(e.position())
+            if self._entry_at(u, v) is press["entry"]:
+                self._activate(press["entry"])
+        if self.geom_pending:
+            self._apply_geometry()
+        self._recheck_hover()
+        self.update()
+
+    def leaveEvent(self, e):
+        if self.press is None:
+            self.div_hot = False
+            self.unsetCursor()
+            self._set_hover(0.0)
+            self.update()
+
+    def _recheck_hover(self):
+        pos = self.mapFromGlobal(QCursor.pos())
+        if self.rect().contains(pos):
+            u, v = self._uv(QPointF(pos))
+            self.mouse_u = u
+            self._set_hover(1.0 if self._in_band(u, v) else 0.0)
+        else:
+            self._set_hover(0.0)
+        self._ensure_anim()
+
+    def _move_to(self, gp):
+        scr = QGuiApplication.screenAt(gp) or self._screen()
+        g = scr.geometry()
+        d = {"left": gp.x() - g.left(), "right": g.right() - gp.x(),
+             "top": gp.y() - g.top(), "bottom": g.bottom() - gp.y()}
+        edge = min(d, key=d.get)
+        if edge != self.cfg["edge"] or scr.name() != (self.cfg.get("screen") or QGuiApplication.primaryScreen().name()):
+            self.cfg["edge"] = edge
+            self.cfg["screen"] = scr.name()
+            self._apply_geometry()
+
+    # ---- windows & running apps ------------------------------------------------------
+    @staticmethod
+    def _match(it, w):
+        m = it.match
+        if m:
+            if m.get("class") and w["cls"] != m["class"]:
+                return False
+            if m.get("title") and w["title"] != m["title"]:
+                return False
+            if m.get("exe") and os.path.basename(w["exe"]) != m["exe"].lower():
+                return False
+            return True
+        return bool(it.exe) and w["exe"] == it.exe
+
+    @staticmethod
+    def _skip_window(w):
+        """True for windows that are not a real app window (helpers, hosts, popups, shell)."""
+        exe, cls = w["exe"], w["cls"]
+        if not exe or cls in SKIP_CLASSES:
+            return True
+        base = os.path.basename(exe)
+        if base in SKIP_EXES:
+            return True
+        if base == "explorer.exe" and cls != "CabinetWClass":
+            return True
+        # Chromium/Electron: only the main window class is a real window (_0 = hidden message
+        # window, other numbers = popups/tooltips); this is what filters Edge background hosts.
+        if cls.startswith("Chrome_WidgetWin_") and cls != "Chrome_WidgetWin_1":
+            return True
+        if cls.startswith(("Chrome_RenderWidgetHost", "Intermediate D3D")):
+            return True
+        if not w.get("iconic", False) and (w.get("w", 999) < 100 or w.get("h", 999) < 40):
+            return True                      # a minimized window is tiny but real; otherwise tiny = helper
+        ex = w.get("ex", 0)
+        if ex & WS_EX_NOACTIVATE and not ex & WS_EX_APPWINDOW:
+            return True
+        return False
+
+    def _scan(self):
+        """Assign open windows to pinned items; return {exe: info} for the rest."""
+        wins = dockwin.list_app_windows(os.getpid())
+        assigned = {id(it): [] for it in self.items}
+        exes = {id(it): set() for it in self.items}
+        rest = {}
+        for w in wins:
+            if self._skip_window(w):
+                continue
+            owner = next((it for it in self.items if self._match(it, w)), None)
+            if owner is not None:
+                assigned[id(owner)].append(w["hwnd"])
+                exes[id(owner)].add(w["exe_raw"])
+                continue
+            info = rest.setdefault(w["exe"], {"hwnds": [], "title": w["title"], "raw": w["exe_raw"],
+                                              "aumid": w.get("aumid")})
+            info["hwnds"].append(w["hwnd"])
+        changed = False
+        for it in self.items:
+            it.hwnds = assigned[id(it)]
+            it.proc_exes = exes[id(it)]
+            running = bool(it.hwnds)
+            if running != it.running:
+                it.running = running
+                changed = True
+        return rest, changed
+
+    def _running_item(self, key, info):
+        it = self.run_cache.get(key)
+        if it is None:
+            aumid = info.get("aumid")
+            if aumid:
+                data = {"path": "shell:AppsFolder\\" + aumid, "match": {"exe": os.path.basename(key)}}
+            else:
+                data = {"path": info["raw"]}
+            try:
+                it = DockItem(data, kind="run", hint_exe=os.path.basename(key))
+                if it.missing and aumid and info["raw"]:
+                    # the process reports an app ID that has no Start entry; use the exe instead
+                    it = DockItem({"path": info["raw"]}, kind="run", hint_exe=os.path.basename(key))
+                fd = dockwin.file_description(info["raw"]) if info["raw"] else None
+                if fd:
+                    it.data["name"] = it.name = fd
+            except Exception:
+                return None
+            if it.missing or not it.name:
+                it.data["name"] = it.name = info["title"] or os.path.basename(key)
+            it.key = key
+            self.run_cache[key] = it
+        return it
+
+    def _poll(self):
+        try:
+            rest, changed = self._scan()
+        except Exception:
+            return
+        structure = False
+        current = {r.key: r for r in self.running}
+        for key, info in rest.items():
+            it = current.get(key)
+            if it is None:
+                it = self._running_item(key, info)
+                if it is None:
+                    continue
+                it.p, it.target = 0.0, 1.0
+                self.running.append(it)
+                structure = True
+            elif it.target <= 0:
+                it.target = 1.0
+                structure = True
+            it.hwnds = info["hwnds"]
+            it.title = info["title"]
+            it.proc_exes = {info["raw"]}
+            it.running = True
+        for it in self.running:
+            if it.key not in rest and it.target > 0:
+                if self.drag is not None and self.drag["item"] is it:
+                    continue
+                it.target = 0.0
+                structure = True
+        if structure:
+            self._ensure_anim()
+            self._request_geometry()
+        self._fullscreen_check()
+        if changed or structure:
+            self.update()
+
+    def _fullscreen_check(self):
+        hwnd = int(self.winId())
+        try:
+            full = dockwin.fullscreen_app_on_monitor_of(hwnd, os.getpid())
+        except Exception:
+            full = False
+        if full and self.isVisible():
+            self.hidden_for_fullscreen = True
+            self.hide()
+        elif not full and self.hidden_for_fullscreen:
+            self.hidden_for_fullscreen = False
+            self.show()
+        elif self.isVisible():
+            dockwin.set_topmost(hwnd)
+
+    # ---- launching ---------------------------------------------------------------------
+    def _activate(self, it):
+        if it.missing:
+            if it.kind == "pin":
+                ans = QMessageBox.question(None, APP_NAME, "Can't find:\n%s\n\nRemove it from the dock?" % it.path)
+                if ans == QMessageBox.StandardButton.Yes:
+                    self._remove(it)
+            return
+        try:
+            self._scan()
+        except Exception:
+            pass
+        wins = it.hwnds
+        if it.kind == "run" and not wins:
+            return
+        if wins:
+            fg = dockwin.foreground_window()
+            target = wins[-1] if (fg in wins and len(wins) > 1) else wins[0]
+            dockwin.focus_window(target)
+            return
+        try:
+            if it.launch:
+                os.startfile(it.launch)
+            elif is_shell_path(it.path):
+                os.startfile(os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "explorer.exe"),
+                             arguments=it.path)
+            elif it.exe and os.path.splitext(it.path)[1].lower() == ".exe":
+                if it.args:
+                    os.startfile(it.path, arguments=it.args, cwd=os.path.dirname(it.path))
+                else:
+                    os.startfile(it.path, cwd=os.path.dirname(it.path))
+            else:
+                os.startfile(it.path)
+        except OSError as ex:
+            QMessageBox.warning(None, APP_NAME, "Couldn't open %s:\n%s" % (it.name, ex))
+            return
+        it.bounce_start = time.monotonic()
+        self._ensure_anim()
+        QTimer.singleShot(1500, self._poll)
+
+    # ---- items ------------------------------------------------------------------------
+    def _save(self):
+        self.cfg["items"] = [it.data for it in self.items]
+        try:
+            dockconfig.save(self.cfg)
+        except OSError as ex:
+            QMessageBox.warning(None, APP_NAME, "Couldn't save settings:\n%s" % ex)
+
+    def _known(self, path):
+        key = path if (is_url(path) or is_shell_path(path)) else os.path.normcase(os.path.normpath(path))
+        for it in self.items:
+            p = it.path
+            other = p if (is_url(p) or is_shell_path(p)) else os.path.normcase(os.path.normpath(p))
+            if other.lower() == key.lower():
+                return True
+        return False
+
+    def _add_paths(self, paths, index=None, presence=0.0):
+        index = len(self.items) if index is None else max(0, min(index, len(self.items)))
+        added = 0
+        for p in paths:
+            if not (is_url(p) or is_shell_path(p)):
+                p = os.path.normpath(p)
+                if not os.path.exists(p):
+                    continue
+            if self._known(p):
+                continue
+            try:
+                it = DockItem({"path": p})
+            except Exception:
+                continue
+            it.p, it.target = (presence if added == 0 and presence > 0 else 0.0), 1.0
+            self.items.insert(index + added, it)
+            added += 1
+        if added:
+            self._save()
+            self._ensure_anim()
+            self._request_geometry()
+            QTimer.singleShot(200, self._poll)
+        return added
+
+    def _pin_running(self, it, index=None, presence=0.0):
+        data = {"path": it.path, "name": it.name}
+        if it.match:
+            data["match"] = dict(it.match)
+        new = DockItem(data)
+        index = len(self.items) if index is None else max(0, min(index, len(self.items)))
+        new.p, new.target = (presence if presence > 0 else 0.0), 1.0
+        new.running, new.hwnds = it.running, list(it.hwnds)
+        self.items.insert(index, new)
+        it.target = 0.0
+        self._save()
+        self._ensure_anim()
+        self._request_geometry()
+
+    def _remove(self, it):
+        if it not in self.items:
+            return
+        i = self.items.index(it)
+        del self.items[i]
+        self.gaps.append(Slot("gap", index=i, p=1.0, target=0.0))   # close the slot smoothly
+        self._save()
+        self._ensure_anim()
+        self._request_geometry()
+        QTimer.singleShot(200, self._poll)
+
+    # ---- drag & drop from Explorer / desktop / Start --------------------------------
+    @staticmethod
+    def _mime_paths(mime):
+        paths = []
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile() and url.toLocalFile():
+                    paths.append(url.toLocalFile())
+                elif url.scheme() in ("http", "https"):
+                    paths.append(url.toString())
+        if not paths:
+            for fmt in mime.formats():
+                if "Shell IDList Array" in fmt:
+                    try:
+                        paths = dockwin.parse_shell_idlist(bytes(mime.data(fmt)))
+                    except Exception:
+                        paths = []
+                    break
+        return paths
+
+    @staticmethod
+    def _accept(e):
+        # Never accept a "move": Explorer would delete the original file.
+        if e.possibleActions() & Qt.DropAction.LinkAction:
+            e.setDropAction(Qt.DropAction.LinkAction)
+        else:
+            e.setDropAction(Qt.DropAction.CopyAction)
+        e.accept()
+
+    def dragEnterEvent(self, e):
+        paths = self._mime_paths(e.mimeData())
+        _debug("dragEnter formats=%s paths=%s actions=%s" % (e.mimeData().formats(), paths, e.possibleActions()))
+        if not paths:
+            e.ignore()
+            return
+        self.ext_drag = paths
+        self._accept(e)
+        self._drag_over(e)
+
+    def _drag_over(self, e):
+        u, v = self._uv(e.position())
+        self.mouse_u = u
+        self._set_hover(1.0)
+        self._open_gap(self._insert_index(u))
+        self.update()
+
+    def dragMoveEvent(self, e):
+        if self.ext_drag is None:
+            e.ignore()
+            return
+        self._accept(e)
+        self._drag_over(e)
+
+    def dragLeaveEvent(self, e):
+        _debug("dragLeave")
+        self.ext_drag = None
+        self._close_gap()
+        if self.geom_pending:
+            self._apply_geometry()
+        self._recheck_hover()
+
+    def dropEvent(self, e):
+        paths = self.ext_drag or self._mime_paths(e.mimeData())
+        _debug("drop paths=%s gap=%s" % (paths, self.drag_gap and self.drag_gap.index))
+        self.ext_drag = None
+        self._accept(e)
+        index, presence = self._take_gap()
+        if index is None:
+            u, v = self._uv(e.position())
+            index = self._insert_index(u)
+        if not self._add_paths(paths, index, presence):
+            self._ensure_anim()
+        if self.geom_pending:
+            self._apply_geometry()
+        self._recheck_hover()
+
+    # ---- context menu ---------------------------------------------------------------
+    def contextMenuEvent(self, e):
+        u, v = self._uv(QPointF(e.pos()))
+        it = self._entry_at(u, v)
+        menu = QMenu(self)
+        if it is not None:
+            title = menu.addAction(it.name)
+            title.setEnabled(False)
+            if it.kind == "run":
+                menu.addAction("Keep in Dock").triggered.connect(lambda: self._pin_running(it))
+                if not is_shell_path(it.path):
+                    menu.addAction("Show in Explorer").triggered.connect(lambda: self._reveal(it.path))
+            else:
+                menu.addAction("Open").triggered.connect(lambda: self._activate(it))
+                if not is_shell_path(it.path) and not is_url(it.path):
+                    menu.addAction("Show in Explorer").triggered.connect(lambda: self._reveal(it.path))
+                menu.addAction("Remove from Dock").triggered.connect(lambda: self._remove(it))
+                menu.addSeparator()
+                menu.addAction("Change icon…").triggered.connect(lambda: self._change_icon(it))
+                if it.data.get("icon") and it.data.get("icon") != "system":
+                    menu.addAction("Reset icon").triggered.connect(lambda: self._set_icon(it, None))
+                if it.default_icon and it.data.get("icon") != "system":
+                    menu.addAction("Use Windows icon").triggered.connect(lambda: self._set_icon(it, "system"))
+            if it.hwnds:
+                menu.addSeparator()
+                menu.addAction("Close").triggered.connect(lambda: self._close_app(it))
+                killable = sorted(x for x in it.proc_exes if dockwin.can_end_task(x))
+                if killable:
+                    menu.addAction("End task…").triggered.connect(lambda: self._end_task(it, killable))
+            menu.addSeparator()
+        menu.addAction("Add app…").triggered.connect(self._add_app_dialog)
+        menu.addAction("Add folder…").triggered.connect(self._add_folder_dialog)
+        menu.addSeparator()
+
+        pos_menu = menu.addMenu("Position")
+        group = QActionGroup(pos_menu)
+        cur_screen = self._screen()
+        for n, s in enumerate(QGuiApplication.screens(), 1):
+            g = s.geometry()
+            label = "Monitor %d  (%d×%d%s)" % (n, g.width(), g.height(),
+                                               ", primary" if s is QGuiApplication.primaryScreen() else "")
+            sub = pos_menu.addMenu(label)
+            for edge in dockconfig.EDGES:
+                a = sub.addAction(edge.capitalize())
+                a.setCheckable(True)
+                a.setChecked(s is cur_screen and edge == self.edge)
+                group.addAction(a)
+                a.triggered.connect(lambda _c=False, s=s, edge=edge: self._set_position(s, edge))
+        pos_menu.addSeparator()
+        pos_menu.addAction("Tip: Shift+drag the dock to move it").setEnabled(False)
+
+        size_menu = menu.addMenu("Icon size")
+        g1 = QActionGroup(size_menu)
+        for sz in dockconfig.ICON_SIZES:
+            a = size_menu.addAction("%d px" % sz)
+            a.setCheckable(True)
+            a.setChecked(sz == self.B)
+            g1.addAction(a)
+            a.triggered.connect(lambda _c=False, sz=sz: self._set_cfg("icon_size", sz))
+
+        style_menu = menu.addMenu("Icon style")
+        gs = QActionGroup(style_menu)
+        for value, label in (("detailed", "Detailed"), ("simple", "Simple")):
+            a = style_menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(ICON_STYLE == value)
+            gs.addAction(a)
+            a.triggered.connect(lambda _c=False, value=value: self._set_icon_style(value))
+
+        mag_menu = menu.addMenu("Magnified size")
+        g2 = QActionGroup(mag_menu)
+        off = mag_menu.addAction("Off")
+        off.setCheckable(True)
+        off.setChecked(self.M <= self.B)
+        g2.addAction(off)
+        off.triggered.connect(lambda: self._set_cfg("magnified_size", self.B))
+        for sz in dockconfig.MAGNIFIED_SIZES:
+            a = mag_menu.addAction("%d px" % sz)
+            a.setCheckable(True)
+            a.setChecked(sz == self.M and self.M > self.B)
+            a.setEnabled(sz > self.B)
+            g2.addAction(a)
+            a.triggered.connect(lambda _c=False, sz=sz: self._set_cfg("magnified_size", sz))
+
+        menu.addSeparator()
+        startup = menu.addAction("Start with Windows")
+        startup.setCheckable(True)
+        startup.setChecked(os.path.exists(dockconfig.STARTUP_LNK))
+        startup.triggered.connect(self._toggle_startup)
+        menu.addSeparator()
+        menu.addAction("Quit Dock").triggered.connect(QApplication.instance().quit)
+
+        self._set_hover(0.0)
+        menu.exec(e.globalPos())
+        self._recheck_hover()
+
+    def _change_icon(self, it):
+        start = os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(None, "Choose an icon for %s" % it.name, start,
+                                              "Images (*.png *.ico *.jpg *.jpeg *.bmp);;All files (*)")
+        if not path:
+            return
+        img = load_image_file(path)
+        if img is None:
+            QMessageBox.warning(None, APP_NAME, "Couldn't read that image.")
+            return
+        if max(img.width(), img.height()) > 512:
+            img = img.scaled(512, 512, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        os.makedirs(ICON_USER_DIR, exist_ok=True)
+        slug = "".join(c if c.isalnum() else "-" for c in it.name.lower())[:24] or "icon"
+        name = "%s-%d.png" % (slug, int(time.time()))
+        if not img.save(os.path.join(ICON_USER_DIR, name), "PNG"):
+            QMessageBox.warning(None, APP_NAME, "Couldn't save the icon.")
+            return
+        self._set_icon(it, name)
+
+    def _set_icon(self, it, value):
+        """value: a file name in %APPDATA%\\Dock\\icons, 'system' (Windows icon), or None (default)."""
+        if it not in self.items:
+            return
+        data = dict(it.data)
+        if value is None:
+            data.pop("icon", None)
+        else:
+            data["icon"] = value
+        new = DockItem(data)
+        new.p, new.target = it.p, it.target
+        new.running, new.hwnds, new.proc_exes = it.running, it.hwnds, it.proc_exes
+        self.items[self.items.index(it)] = new
+        self._save()
+        self.update()
+
+    def _close_app(self, it):
+        dockwin.close_windows(list(it.hwnds))
+        QTimer.singleShot(1200, self._poll)
+
+    def _end_task(self, it, exes):
+        box = QMessageBox()
+        box.setWindowFlags(box.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        box.setWindowTitle("End task")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("End task for %s?" % it.name)
+        box.setInformativeText("Unsaved work will be lost.")
+        end = box.addButton("End task", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is not end:
+            return
+        for exe in exes:
+            dockwin.end_task(exe)
+        QTimer.singleShot(600, self._poll)
+
+    def _reveal(self, path):
+        try:
+            os.startfile(os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "explorer.exe"),
+                         arguments='/select,"%s"' % path)
+        except OSError:
+            pass
+
+    def _set_position(self, screen, edge):
+        self.cfg["screen"] = screen.name()
+        self.cfg["edge"] = edge
+        self._save()
+        self._apply_geometry()
+
+    def _set_icon_style(self, style):
+        self.cfg["icon_style"] = style
+        set_icon_style(style)
+        self._reload_icons()
+        self._save()
+
+    def _reload_icons(self):
+        """Rebuild every item's images for the current style (custom icons keep priority)."""
+        def rebuild(old):
+            new = DockItem(old.data, kind=old.kind, hint_exe=old.hint_exe)
+            new.key, new.p, new.target = old.key, old.p, old.target
+            new.running, new.hwnds, new.proc_exes = old.running, old.hwnds, old.proc_exes
+            new.title, new.bounce_start = old.title, old.bounce_start
+            return new
+        pressed = self.press.get("entry") if self.press else None
+        self.items = [rebuild(it) for it in self.items]
+        self.running = [rebuild(it) for it in self.running]
+        self.run_cache.clear()
+        for r in self.running:
+            if r.key:
+                self.run_cache[r.key] = r
+        if pressed is not None or self.drag is not None:
+            self.press = None
+            self.drag = None
+        self.update()
+
+    def _set_cfg(self, key, value):
+        self.cfg[key] = value
+        self._save()
+        self._apply_geometry()
+
+    def _add_app_dialog(self):
+        start = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs")
+        files, _ = QFileDialog.getOpenFileNames(None, "Add app to Dock", start,
+                                                "Apps and shortcuts (*.exe *.lnk *.url);;All files (*)")
+        if files:
+            self._add_paths(files)
+
+    def _add_folder_dialog(self):
+        folder = QFileDialog.getExistingDirectory(None, "Add folder to Dock", os.path.expanduser("~"))
+        if folder:
+            self._add_paths([folder])
+
+    def _toggle_startup(self, checked):
+        try:
+            if checked:
+                if getattr(sys, "frozen", False):
+                    target, args, wd = sys.executable, "", os.path.dirname(sys.executable)
+                else:
+                    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+                    script = os.path.abspath(__file__)
+                    target, args, wd = pyw, '"%s"' % script, os.path.dirname(script)
+                os.makedirs(dockconfig.STARTUP_DIR, exist_ok=True)
+                dockwin.create_shortcut(dockconfig.STARTUP_LNK, target, args, wd,
+                                        icon=target if getattr(sys, "frozen", False) else "",
+                                        description="Dock")
+            elif os.path.exists(dockconfig.STARTUP_LNK):
+                os.remove(dockconfig.STARTUP_LNK)
+        except OSError as ex:
+            QMessageBox.warning(None, APP_NAME, "Couldn't change the startup setting:\n%s" % ex)
+
+
+MENU_QSS = """
+QMenu { background: #2a2a2e; color: #f2f2f2; border: 1px solid #45454b; padding: 5px; }
+QMenu::item { padding: 6px 26px 6px 26px; border-radius: 4px; }
+QMenu::item:selected { background: #3a6fd8; color: white; }
+QMenu::item:disabled { color: #8c8c92; }
+QMenu::separator { height: 1px; background: #45454b; margin: 5px 8px; }
+QMenu::indicator { width: 14px; height: 14px; left: 6px; }
+QMessageBox { background: #2a2a2e; }
+QMessageBox QLabel { color: #f2f2f2; font-size: 10pt; }
+QMessageBox QPushButton { background: #3a3a40; color: #f2f2f2; border: 1px solid #55555c; border-radius: 5px;
+                          padding: 5px 16px; min-width: 70px; }
+QMessageBox QPushButton:hover { background: #47474e; }
+QMessageBox QPushButton:default { border: 1px solid #3a6fd8; }
+"""
+
+
+def _log_exception(etype, value, tb):
+    # Keep running after an unexpected error instead of letting PyQt abort; log it locally.
+    import traceback
+    text = "".join(traceback.format_exception(etype, value, tb))
+    if sys.stderr:
+        print(text, file=sys.stderr, flush=True)
+    try:
+        os.makedirs(dockconfig.CONFIG_DIR, exist_ok=True)
+        with open(os.path.join(dockconfig.CONFIG_DIR, "error.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+    except OSError:
+        pass
+
+
+def main():
+    sys.excepthook = _log_exception
+    dockwin.com_init()
+    mutex = dockwin.single_instance("Local\\meisterluke.Dock.single-instance")
+    if mutex is None:
+        return 0
+    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setApplicationName(APP_NAME)
+    app.setQuitOnLastWindowClosed(False)
+    ico = resource(os.path.join("assets", "dock.ico"))
+    if os.path.exists(ico):
+        app.setWindowIcon(QIcon(ico))
+    pal = QPalette()
+    pal.setColor(QPalette.ColorRole.Window, QColor(42, 42, 46))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor(242, 242, 242))
+    pal.setColor(QPalette.ColorRole.Base, QColor(30, 30, 34))
+    pal.setColor(QPalette.ColorRole.Text, QColor(242, 242, 242))
+    pal.setColor(QPalette.ColorRole.Button, QColor(52, 52, 58))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor(242, 242, 242))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor(58, 111, 216))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
+    app.setPalette(pal)
+    app.setStyleSheet(MENU_QSS)
+    cfg = dockconfig.load()
+    set_icon_style(cfg.get("icon_style", "detailed"))
+    try:   # add the new key once, leaving everything else as it was
+        with open(dockconfig.CONFIG_PATH, encoding="utf-8-sig") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict) or "icon_style" not in raw:
+            dockconfig.save(cfg)
+    except Exception:
+        pass
+    dock = Dock(cfg)
+    dock.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

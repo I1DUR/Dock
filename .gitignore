@@ -1,0 +1,19 @@
+# build outputs
+build/
+dist/
+*.exe
+*.spec.bak
+# python
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+env/
+# personal config / logs / screenshots
+config.json
+config.json.*
+*.log
+screenshots/
+*.tmp
+.vscode/
+.idea/
